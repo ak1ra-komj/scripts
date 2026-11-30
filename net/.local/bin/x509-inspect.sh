@@ -36,16 +36,6 @@ EOF
     exit "${exit_code}"
 }
 
-cn_or_dn() {
-    local dn="$1" cn
-    if [[ "${dn}" =~ (^|[,+])CN=((\\.|[^,+])+)([,+]|$) ]]; then
-        cn="${BASH_REMATCH[2]}"
-        printf '%s' "${cn//\\,/,}"
-    else
-        printf '%s' "${dn}"
-    fi
-}
-
 extract_certificates() {
     local input="$1" outdir="$2"
     awk -v outdir="${outdir}" '
@@ -65,11 +55,11 @@ extract_certificates() {
 inspect_certificate() {
     local cert="$1"
     local text serial fingerprint subject_dn issuer_dn not_before not_after
-    local subject issuer kind key_description san_output san_names
+    local kind key_description san_output san_names
 
     text=$(openssl x509 -in "${cert}" -noout \
         -serial -subject -issuer -startdate -enddate \
-        -fingerprint -sha256 -nameopt RFC2253 -dateopt iso_8601 -text) ||
+        -fingerprint -sha256 -nameopt oneline,-space_eq -dateopt iso_8601 -text) ||
         die "failed to parse certificate: ${cert}"
 
     serial=$(sed -n 's/^serial=//p' <<<"${text}" | tr '[:lower:]' '[:upper:]')
@@ -82,9 +72,6 @@ inspect_certificate() {
 
     [[ -n "${serial}" && -n "${fingerprint}" ]] ||
         die "certificate is missing required metadata: ${cert}"
-
-    subject=$(cn_or_dn "${subject_dn}")
-    issuer=$(cn_or_dn "${issuer_dn}")
 
     san_output=$(openssl x509 -in "${cert}" -noout -ext subjectAltName 2>/dev/null || true)
     san_names=$(sed -n '2,$p' <<<"${san_output}" |
@@ -133,9 +120,9 @@ inspect_certificate() {
     fi
 
     printf 'X.509v3 %s (%s)\n' "${kind}" "${key_description}"
-    printf '  Subject:     %s\n' "${subject}"
+    printf '  Subject:     %s\n' "${subject_dn}"
     [[ -z "${san_names}" ]] || printf '  SAN:         %s\n' "${san_names}"
-    printf '  Issuer:      %s\n' "${issuer}"
+    printf '  Issuer:      %s\n' "${issuer_dn}"
     printf '  Valid from:  %s\n' "${not_before/ /T}"
     printf '          to:  %s\n' "${not_after/ /T}"
     printf '  Serial:      %s\n' "${serial}"
