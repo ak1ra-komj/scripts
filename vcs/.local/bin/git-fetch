@@ -18,6 +18,9 @@ fi
 # shellcheck disable=SC2016
 find -- "${search_dir}" -name .git \( -type d -o -type f \) -prune -print0 |
     xargs -0 -r -P "${jobs}" -I{} sh -c '
+        # Validate this entry directly, without discovering a parent repository.
+        git rev-parse --resolve-git-dir "${1}" >/dev/null 2>&1 || exit 0
+
         repo="${1%/.git}"
         GIT_TERMINAL_PROMPT=0 git -C "${repo}" fetch --all --quiet </dev/null ||
             { printf "git-fetch: failed: %s\n" "${repo}" >&2; exit 1; }
