@@ -20,7 +20,7 @@
 | `net` | `~/.local/bin` | `curl-header.sh`, `curl-time.sh`, `x509-inspect.sh` |
 | `vcs` | `~/.local/bin` | `git-clone`, `git-fetch` |
 | `media` | `~/.local/bin` | `mktrans`, `mpv-grid.sh`, `video-frames-extractor.sh`, `video-streams-extractor.sh` |
-| `misc` | `~/.local/bin` | `bash-history-archive.sh`, `install-ansible.sh`, `mul_table.py` |
+| `misc` | `~/.local/bin` | `agent-warmup-setup.sh`, `bash-history-archive.sh`, `install-ansible.sh`, `mul_table.py` |
 
 ### Non-Stow directories
 
