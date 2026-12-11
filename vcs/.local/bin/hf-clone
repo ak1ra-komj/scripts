@@ -1,0 +1,97 @@
+#!/bin/sh
+# Install and configure Git LFS and Git Xet before use:
+# https://huggingface.co/docs/hub/xet/using-xet-storage#git-xet
+set -e
+set -u
+
+usage() {
+    printf '%s\n' 'Usage: hf-clone [-f FILE] [OWNER/MODEL | HTTPS_URL]...' \
+        'FILE contains one model per line. Blank lines and # comments are ignored.' \
+        'Destination: ~/models/huggingface.co/OWNER/MODEL (override the root with MODELS_DIR)'
+}
+
+require_command() {
+    for cmd; do
+        command -v "${cmd}" >/dev/null || {
+            printf 'Missing command: %s\n' "${cmd}" >&2
+            exit 1
+        }
+    done
+}
+
+retry() {
+    for attempt in 1 2 3; do
+        "$@" && return 0
+        [ "${attempt}" -lt 3 ] || return 1
+        printf 'Retrying %s after attempt %s\n' "${repo}" "${attempt}" >&2
+        sleep "${attempt}"
+    done
+}
+
+clone_model() {
+    repo=${1#https://huggingface.co/}
+    repo=${repo%/}
+    repo=${repo%.git}
+    case "${repo}" in
+        */*/* | /* | */ | .* | */.* | *[!A-Za-z0-9._/-]*) ;;
+        */*)
+            url="https://huggingface.co/${repo}"
+            dest="${MODELS_DIR:-${HOME}/models}/huggingface.co/${repo}"
+            if [ -e "${dest}/.git" ]; then
+                if [ "$(git -C "${dest}" config --get remote.origin.url)" != "${url}" ]; then
+                    printf 'Unexpected origin in %s\n' "${dest}" >&2
+                    return 1
+                fi
+                retry git -C "${dest}" fetch origin || return 1
+            else
+                mkdir -p "${dest%/*}" || return 1
+                retry env GIT_LFS_SKIP_SMUDGE=1 git clone -- "${url}" "${dest}" || return 1
+            fi
+            retry git -C "${dest}" lfs pull origin
+            return $?
+            ;;
+    esac
+    printf 'Invalid model repository: %s\n' "${1}" >&2
+    return 1
+}
+
+main() {
+    file=''
+    while getopts 'hf:' opt; do
+        case "${opt}" in
+            h)
+                usage
+                exit 0
+                ;;
+            f) file=${OPTARG} ;;
+            *)
+                usage >&2
+                exit 2
+                ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    if [ -n "${file}" ]; then
+        cr=$(printf '\r')
+        while IFS= read -r line || [ -n "${line}" ]; do
+            line=${line%"${cr}"}
+            case "${line}" in '' | '#'*) continue ;; esac
+            set -- "$@" "${line}"
+        done <"${file}"
+    fi
+    if [ "$#" -eq 0 ]; then
+        usage >&2
+        exit 2
+    fi
+    require_command git git-lfs git-xet
+    status=0
+    for model; do
+        if ! clone_model "${model}"; then
+            printf 'Failed: %s\n' "${model}" >&2
+            status=1
+        fi
+    done
+    exit "${status}"
+}
+
+main "$@"

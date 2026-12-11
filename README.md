@@ -18,7 +18,7 @@
 | `k8s` | `~/.local/lib` | `kube-config-selector.sh` (non-executable, sourced) |
 | `docker` | `~/.local/bin` | `docker-rm.sh` |
 | `net` | `~/.local/bin` | `curl-header.sh`, `curl-time.sh`, `x509-inspect.sh` |
-| `vcs` | `~/.local/bin` | `git-clone`, `git-fetch` |
+| `vcs` | `~/.local/bin` | `git-clone`, `git-fetch`, `hf-clone` |
 | `media` | `~/.local/bin` | `mktrans`, `mpv-grid.sh`, `video-frames-extractor.sh`, `video-streams-extractor.sh` |
 | `misc` | `~/.local/bin` | `agent-warmup-setup.sh`, `bash-history-archive.sh`, `install-ansible.sh`, `mul_table.py` |
 
