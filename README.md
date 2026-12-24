@@ -29,6 +29,7 @@
 | `admin/net` | 特权网络工具 | `conntrack-count.sh` |
 | `admin/pve` | Proxmox VE 宿主机工具 | `pvehost-backup.sh` |
 | `admin/storage` | 磁盘与 ZFS 管理工具 | `wwn-ata-mapping.sh`, `zfs-release.sh` |
+| `admin/udev-rsync` | 插盘自动 rsync 镜像 | `udev_rsync.py` (见 [admin/udev-rsync/README.md](./admin/udev-rsync/README.md)) |
 | `pwsh` | Windows PowerShell 脚本 | `Invoke-Mpv-Grid.ps1`, `Invoke-Winget-Install.ps1` |
 | `ahk` | Windows AutoHotkey v2 脚本 | `MaxMonitorWorkArea.ahk` |
 | `manifests` | 示例与预设清单 | `winget-packages.json`, `k8s/rbac/readers.yaml` |

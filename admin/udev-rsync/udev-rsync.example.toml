@@ -1,0 +1,29 @@
+# Copy to `<profile>.toml` and fill in the source and target filesystem UUIDs.
+# Source and target are mirrored 1:1 at the filesystem root.
+#
+# Profile name comes from the filename:
+#   data.toml -> udev-rsync@data.service
+#   target.uuid -> udev rule -> systemd oneshot service
+
+[source]
+path = "/mnt/data"
+uuid = "01234567-89ab-4cde-8f01-23456789abcd"
+
+[target]
+uuid = "REPLACE_WITH_TARGET_DISK_UUID"
+# Optional (defaults shown):
+# fstype = "xfs"
+# mount = "/mnt/udev-rsync/data"
+# mount_options = ["noatime", "nosuid", "nodev", "noexec"]
+
+[rsync]
+# Optional (defaults shown):
+# args = [
+#   "--archive",
+#   "--numeric-ids",
+#   "--acls",
+#   "--xattrs",
+#   "--delete",
+#   "--one-file-system",
+#   "--stats",
+# ]

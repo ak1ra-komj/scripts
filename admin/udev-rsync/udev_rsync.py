@@ -1,0 +1,945 @@
+#!/usr/bin/python3 -B
+"""udev-triggered rsync mirror for dedicated removable/cold-storage disks.
+
+Pure Python 3.11+ standard library single-file tool:
+  - check   validate a <profile>.toml file
+  - list    list installed profiles and their service state
+  - install install or update a profile, systemd unit, and udev rule
+  - remove  remove an installed profile (and shared files if last)
+  - run     mount target disk, run rsync, sync and unmount
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from string import Template
+from types import FrameType
+from typing import Any
+
+APP_NAME = "udev-rsync"
+MODULE_NAME = "udev_rsync"
+
+DEFAULT_TARGET_FSTYPE = "xfs"
+DEFAULT_MOUNT_OPTIONS = ("noatime", "nosuid", "nodev", "noexec")
+DEFAULT_RSYNC_ARGS = (
+    "--archive",
+    "--numeric-ids",
+    "--acls",
+    "--xattrs",
+    "--delete",
+    "--one-file-system",
+    "--stats",
+)
+
+RUNTIME_COMMANDS = ("rsync", "mount", "umount", "findmnt", "sync", "blkid")
+INSTALL_COMMANDS = ("systemctl", "udevadm", "systemd-escape", "findmnt")
+REMOVE_COMMANDS = ("systemctl", "udevadm")
+ACTIVE_UNIT_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+FSTYPE_RE = re.compile(r"^[a-z0-9_]+$")
+MOUNT_OPTION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:=-]*$")
+
+# Do not add mount-namespacing directives (e.g. PrivateTmp=yes, ProtectSystem=, ProtectHome=)
+# to this unit: they create a private mount namespace and hide the target disk mount from the host.
+SERVICE_TEMPLATE = Template(
+    """\
+[Unit]
+Description=udev-triggered rsync mirror (%i)
+Documentation=file:$profile_dir/%i.toml
+After=local-fs.target
+ConditionPathExists=$profile_dir/%i.toml
+
+[Service]
+Type=oneshot
+ExecStart=$python_bin -B $runtime_path run %i
+TimeoutStartSec=72h
+TimeoutStopSec=2min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+"""
+)
+
+UDEV_RULE_TEMPLATE = Template(
+    """\
+# Managed by $app_name install (profile: $profile)
+ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="$target_uuid", ENV{ID_FS_TYPE}=="$target_fstype", ENV{UDISKS_IGNORE}="1"
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="$target_uuid", ENV{ID_FS_TYPE}=="$target_fstype", TAG+="systemd", ENV{SYSTEMD_WANTS}+="$service_unit"
+"""
+)
+
+DEVICE_DROPIN_TEMPLATE = Template(
+    """\
+[Unit]
+BindsTo=$device_unit
+After=$device_unit
+"""
+)
+
+
+class UdevRsyncError(Exception):
+    """User-facing operational error carrying an optional process exit code."""
+
+    def __init__(self, message: str, *, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class ConfigError(UdevRsyncError):
+    """Invalid profile configuration."""
+
+
+@dataclass(frozen=True)
+class SystemPaths:
+    """System-level paths used by install, remove, list, and run."""
+
+    profile_dir: Path = Path(f"/etc/{APP_NAME}/profiles")
+    mount_base: Path = Path(f"/mnt/{APP_NAME}")
+    udev_rule_dir: Path = Path("/etc/udev/rules.d")
+    systemd_unit_dir: Path = Path("/etc/systemd/system")
+    runtime_dir: Path = Path(f"/usr/local/libexec/{APP_NAME}")
+    lock_dir: Path = Path("/run/lock")
+    python_bin: Path = Path("/usr/bin/python3")
+
+    @property
+    def unit_template_path(self) -> Path:
+        return self.systemd_unit_dir / f"{APP_NAME}@.service"
+
+    @property
+    def runtime_path(self) -> Path:
+        return self.runtime_dir / f"{MODULE_NAME}.py"
+
+    def profile_path(self, name: str) -> Path:
+        return self.profile_dir / f"{name}.toml"
+
+    def default_mount(self, name: str) -> Path:
+        return self.mount_base / name
+
+    def service_unit(self, name: str) -> str:
+        return f"{APP_NAME}@{name}.service"
+
+    def dropin_dir(self, name: str) -> Path:
+        return self.systemd_unit_dir / f"{self.service_unit(name)}.d"
+
+    def udev_rule_path(self, name: str) -> Path:
+        return self.udev_rule_dir / f"80-{APP_NAME}-{name}.rules"
+
+    def lock_path(self, name: str) -> Path:
+        return self.lock_dir / f"{APP_NAME}-{name}.lock"
+
+
+DEFAULT_PATHS = SystemPaths()
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    path: Path
+    uuid: str
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    uuid: str
+    fstype: str
+    mount: Path
+    mount_options: tuple[str, ...]
+
+    @property
+    def mount_options_str(self) -> str:
+        return ",".join(self.mount_options)
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    source: SourceSpec
+    target: TargetSpec
+    rsync_args: tuple[str, ...]
+
+    @property
+    def has_delete(self) -> bool:
+        return any(arg == "--delete" or arg.startswith("--delete-") or arg == "--del" for arg in self.rsync_args)
+
+
+@dataclass(frozen=True)
+class MountInfo:
+    target: Path
+    source: str | None
+    uuid: str | None
+    fstype: str | None
+
+
+# ---------------------------------------------------------------------------
+# Profile parsing and validation
+# ---------------------------------------------------------------------------
+
+
+def validate_profile_name(name: str) -> None:
+    if not PROFILE_NAME_RE.fullmatch(name):
+        raise ConfigError(f"invalid profile name {name!r}: use 1-32 chars from [a-z0-9_-], starting with [a-z0-9]")
+
+
+def profile_name_from_path(config_path: Path) -> str:
+    filename = config_path.name
+    if not filename.endswith(".toml") or filename == ".toml":
+        raise ConfigError(f"profile file must be named <profile>.toml: {config_path}")
+    name = filename.removesuffix(".toml")
+    validate_profile_name(name)
+    return name
+
+
+def _normalize_uuid(label: str, raw: object) -> str:
+    if not isinstance(raw, str) or not UUID_RE.fullmatch(raw):
+        raise ConfigError(f"{label} must be a valid UUID: {raw!r}")
+    return raw.lower()
+
+
+def _canonical_path(label: str, raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.startswith("/") or raw == "/":
+        raise ConfigError(f"{label} must be an absolute path other than '/': {raw!r}")
+    try:
+        resolved = Path(raw).resolve(strict=False)
+    except OSError as exc:
+        raise ConfigError(f"cannot resolve {label} {raw!r}: {exc}") from exc
+    if str(resolved) != raw:
+        raise ConfigError(f"{label} must be canonical (no symlinks, '..', or trailing slash): {raw!r}")
+    return resolved
+
+
+def _require_table(data: Mapping[str, Any], key: str, config_path: Path) -> Mapping[str, Any]:
+    value = data.get(key)
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{config_path}: missing or invalid [{key}] table")
+    return value
+
+
+def _reject_unknown_keys(table: Mapping[str, Any], allowed: frozenset[str], context: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"{context}: unknown key(s): {', '.join(unknown)}")
+
+
+def _parse_str_list(label: str, raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not raw or not all(isinstance(item, str) and item for item in raw):
+        raise ConfigError(f"{label} must be a non-empty list of non-empty strings")
+    return tuple(raw)
+
+
+def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Profile:
+    """Load and validate a <profile>.toml file."""
+    name = profile_name_from_path(config_path)
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read profile file {config_path}: {exc}") from exc
+
+    try:
+        data = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{config_path}: invalid TOML: {exc}") from exc
+
+    _reject_unknown_keys(data, frozenset({"source", "target", "rsync"}), str(config_path))
+
+    source_tbl = _require_table(data, "source", config_path)
+    _reject_unknown_keys(source_tbl, frozenset({"path", "uuid"}), f"{config_path} [source]")
+    source_path = _canonical_path(f"{config_path}: source.path", source_tbl.get("path"))
+    source_uuid = _normalize_uuid(f"{config_path}: source.uuid", source_tbl.get("uuid"))
+
+    target_tbl = _require_table(data, "target", config_path)
+    _reject_unknown_keys(
+        target_tbl,
+        frozenset({"uuid", "fstype", "mount", "mount_options"}),
+        f"{config_path} [target]",
+    )
+    target_uuid = _normalize_uuid(f"{config_path}: target.uuid", target_tbl.get("uuid"))
+    if source_uuid == target_uuid:
+        raise ConfigError(f"{config_path}: source.uuid and target.uuid must differ")
+
+    fstype = target_tbl.get("fstype", DEFAULT_TARGET_FSTYPE)
+    if not isinstance(fstype, str) or not FSTYPE_RE.fullmatch(fstype):
+        raise ConfigError(f"{config_path}: invalid target.fstype: {fstype!r}")
+
+    mount_raw = target_tbl.get("mount", str(paths.default_mount(name)))
+    target_mount = _canonical_path(f"{config_path}: target.mount", mount_raw)
+    if source_path.is_relative_to(target_mount) or target_mount.is_relative_to(source_path):
+        raise ConfigError(f"{config_path}: source.path and target.mount must not overlap")
+
+    if "mount_options" in target_tbl:
+        mount_options = _parse_str_list(f"{config_path}: target.mount_options", target_tbl["mount_options"])
+        for opt in mount_options:
+            if not MOUNT_OPTION_RE.fullmatch(opt):
+                raise ConfigError(f"{config_path}: invalid target.mount_options entry: {opt!r}")
+    else:
+        mount_options = DEFAULT_MOUNT_OPTIONS
+
+    rsync_tbl = data.get("rsync")
+    if rsync_tbl is None:
+        rsync_args = DEFAULT_RSYNC_ARGS
+    elif not isinstance(rsync_tbl, Mapping):
+        raise ConfigError(f"{config_path}: [rsync] must be a table")
+    else:
+        _reject_unknown_keys(rsync_tbl, frozenset({"args"}), f"{config_path} [rsync]")
+        if "args" in rsync_tbl:
+            rsync_args = _parse_str_list(f"{config_path}: rsync.args", rsync_tbl["args"])
+            if "--" in rsync_args:
+                raise ConfigError(f"{config_path}: rsync.args must not contain '--'")
+        else:
+            rsync_args = DEFAULT_RSYNC_ARGS
+
+    return Profile(
+        name=name,
+        source=SourceSpec(path=source_path, uuid=source_uuid),
+        target=TargetSpec(
+            uuid=target_uuid,
+            fstype=fstype,
+            mount=target_mount,
+            mount_options=mount_options,
+        ),
+        rsync_args=rsync_args,
+    )
+
+
+# ---------------------------------------------------------------------------
+# System command and filesystem helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_root() -> None:
+    if os.geteuid() != 0:
+        raise UdevRsyncError("must be run as root")
+
+
+def _require_commands(commands: Sequence[str]) -> None:
+    missing = [cmd for cmd in commands if shutil.which(cmd) is None]
+    if missing:
+        raise UdevRsyncError(f"required command(s) not installed: {', '.join(missing)}")
+
+
+def _run_cmd(
+    args: Sequence[str],
+    *,
+    check: bool = True,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            list(args),
+            check=False,
+            capture_output=capture,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        raise UdevRsyncError(f"failed to execute {args[0]}: {exc}") from exc
+
+    if check and result.returncode != 0:
+        detail = ((result.stderr or "").strip() or (result.stdout or "").strip()) or f"exit code {result.returncode}"
+        raise UdevRsyncError(f"command failed ({' '.join(args)}): {detail}")
+    return result
+
+
+def query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[MountInfo]:
+    """Query active mounts via findmnt --json."""
+    cmd = ["findmnt", "-J", "-o", "TARGET,SOURCE,UUID,FSTYPE"]
+    if mountpoint is not None:
+        cmd.extend(["--mountpoint", str(mountpoint)])
+    if source is not None:
+        cmd.extend(["--source", source])
+
+    result = _run_cmd(cmd, check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise UdevRsyncError(f"failed to parse findmnt output: {exc}") from exc
+
+    mounts: list[MountInfo] = []
+    for entry in payload.get("filesystems", []):
+        target = entry.get("target")
+        if not isinstance(target, str):
+            continue
+        raw_uuid = entry.get("uuid")
+        mounts.append(
+            MountInfo(
+                target=Path(target),
+                source=entry.get("source"),
+                uuid=raw_uuid.lower() if isinstance(raw_uuid, str) and raw_uuid else None,
+                fstype=entry.get("fstype"),
+            )
+        )
+    return mounts
+
+
+def _resolve_target_device(target: TargetSpec) -> str:
+    """Resolve the unique block device matching target.uuid and verify its fstype."""
+    result = _run_cmd(["blkid", "-t", f"UUID={target.uuid}", "-o", "device"], check=False)
+    devices = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or not devices:
+        raise UdevRsyncError(f"no block device found with target UUID {target.uuid}")
+    if len(devices) > 1:
+        raise UdevRsyncError(f"multiple block devices share target UUID {target.uuid}: {', '.join(devices)}")
+
+    device = devices[0]
+    fstype_result = _run_cmd(["blkid", "-s", "TYPE", "-o", "value", device], check=False)
+    actual_fstype = fstype_result.stdout.strip()
+    if actual_fstype != target.fstype:
+        raise UdevRsyncError(
+            f"target filesystem type mismatch on {device}: expected {target.fstype}, found {actual_fstype or 'unknown'}"
+        )
+    return device
+
+
+def _unit_active_state(service_unit: str) -> str:
+    result = _run_cmd(["systemctl", "show", "-p", "ActiveState", "--value", service_unit], check=False)
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def _service_is_busy(service_unit: str) -> bool:
+    return _unit_active_state(service_unit) in ACTIVE_UNIT_STATES
+
+
+def _is_lock_held(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Runtime execution (mount -> rsync -> sync & unmount)
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _exclusive_lock(lock_path: Path) -> Generator[bool, None, None]:
+    """Acquire a non-blocking exclusive flock; yields False if already held."""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise UdevRsyncError(f"cannot open lock file {lock_path}: {exc}") from exc
+
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _raise_on_signal(signum: int, _frame: FrameType | None) -> None:
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def _handle_signals(handler: Any) -> Generator[None, None, None]:
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    for sig in signals:
+        signal.signal(sig, handler)
+    try:
+        yield
+    finally:
+        for sig, prev in previous.items():
+            signal.signal(sig, prev)
+
+
+def _unmount_target(target: TargetSpec, logger: logging.Logger) -> bool:
+    """Sync and unmount target.mount if it currently holds target.uuid."""
+    try:
+        mounts = query_mounts(mountpoint=target.mount)
+    except UdevRsyncError as exc:
+        logger.error("%s", exc)
+        return False
+
+    if not mounts:
+        return True
+    if len(mounts) != 1 or mounts[0].uuid != target.uuid:
+        found = ", ".join(m.uuid or "unknown" for m in mounts)
+        logger.warning("not unmounting unexpected filesystem at %s (UUID: %s)", target.mount, found)
+        return False
+
+    ok = True
+    logger.info("syncing and unmounting %s", target.mount)
+    try:
+        sync_res = _run_cmd(["sync", "-f", str(target.mount)], check=False, capture=False)
+        if sync_res.returncode != 0:
+            logger.error("sync -f failed for %s (exit code %d)", target.mount, sync_res.returncode)
+            ok = False
+    except UdevRsyncError as exc:
+        logger.error("%s", exc)
+        ok = False
+
+    for attempt in range(3):
+        try:
+            umount_res = _run_cmd(["umount", "--", str(target.mount)], check=False, capture=False)
+        except UdevRsyncError as exc:
+            logger.error("%s", exc)
+            return False
+        if umount_res.returncode == 0:
+            logger.info("unmounted %s", target.mount)
+            return ok
+        if attempt < 2:
+            time.sleep(1)
+
+    logger.error("failed to unmount %s after 3 attempts", target.mount)
+    return False
+
+
+@contextmanager
+def _mounted_target(target: TargetSpec, device: str, logger: logging.Logger) -> Generator[None, None, None]:
+    """Mount target device, verify mount identity, and guarantee sync+unmount on exit."""
+    try:
+        logger.info("mounting %s (%s) at %s", device, target.uuid, target.mount)
+        _run_cmd(
+            [
+                "mount",
+                "-t",
+                target.fstype,
+                "-o",
+                target.mount_options_str,
+                device,
+                str(target.mount),
+            ],
+            check=True,
+            capture=False,
+        )
+
+        mounts = query_mounts(mountpoint=target.mount)
+        if len(mounts) != 1 or mounts[0].uuid != target.uuid or mounts[0].fstype != target.fstype:
+            raise UdevRsyncError(f"mounted filesystem at {target.mount} does not match profile target")
+
+        yield
+    except BaseException:
+        with _handle_signals(signal.SIG_IGN):
+            _unmount_target(target, logger)
+        raise
+    else:
+        with _handle_signals(signal.SIG_IGN):
+            cleaned = _unmount_target(target, logger)
+        if not cleaned:
+            raise UdevRsyncError(f"failed to finalize target mount {target.mount}")
+
+
+def _preflight_checks(profile: Profile) -> str:
+    """Verify source and target preconditions; return the resolved target block device."""
+    target_mount = profile.target.mount
+    if target_mount.is_symlink() or not target_mount.is_dir():
+        raise UdevRsyncError(f"target mount point is not a directory: {target_mount}")
+
+    source_mounts = query_mounts(mountpoint=profile.source.path)
+    if len(source_mounts) != 1:
+        raise UdevRsyncError(f"source is not a single mounted filesystem: {profile.source.path}")
+    if source_mounts[0].uuid != profile.source.uuid:
+        raise UdevRsyncError(
+            f"source UUID mismatch at {profile.source.path}: "
+            f"expected {profile.source.uuid}, found {source_mounts[0].uuid or 'unknown'}"
+        )
+
+    if profile.has_delete:
+        try:
+            with os.scandir(profile.source.path) as entries:
+                if next(entries, None) is None:
+                    raise UdevRsyncError(
+                        f"source filesystem is empty; refusing destructive sync: {profile.source.path}"
+                    )
+        except OSError as exc:
+            raise UdevRsyncError(f"cannot read source directory {profile.source.path}: {exc}") from exc
+
+    device = _resolve_target_device(profile.target)
+    if query_mounts(source=device):
+        raise UdevRsyncError(f"target device {device} ({profile.target.uuid}) is already mounted")
+    if query_mounts(mountpoint=target_mount):
+        raise UdevRsyncError(f"target mount point is already mounted: {target_mount}")
+    return device
+
+
+def _run_rsync(profile: Profile, logger: logging.Logger) -> None:
+    command = [
+        "rsync",
+        *profile.rsync_args,
+        "--",
+        f"{profile.source.path}/",
+        f"{profile.target.mount}/",
+    ]
+    logger.info("mirroring %s/ to %s/", profile.source.path, profile.target.mount)
+    try:
+        child = subprocess.Popen(command)
+    except OSError as exc:
+        raise UdevRsyncError(f"failed to start rsync: {exc}") from exc
+
+    try:
+        rc = child.wait()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    if rc == 24:
+        logger.warning("rsync exited 24 (some source files vanished during transfer); treating as success")
+    elif rc != 0:
+        raise UdevRsyncError(f"rsync failed with exit code {rc}", exit_code=rc)
+    logger.info("mirror completed")
+
+
+def run_profile(
+    profile_name: str,
+    *,
+    paths: SystemPaths = DEFAULT_PATHS,
+    logger: logging.Logger | None = None,
+) -> int:
+    """Execute one mirror run for an installed profile."""
+    validate_profile_name(profile_name)
+    _require_root()
+    _require_commands(RUNTIME_COMMANDS)
+
+    log = logger or logging.getLogger(f"{APP_NAME}[{profile_name}]")
+    profile = load_profile(paths.profile_path(profile_name), paths=paths)
+
+    with _exclusive_lock(paths.lock_path(profile.name)) as acquired:
+        if not acquired:
+            log.info("another run is active; skipping duplicate trigger")
+            return 0
+
+        device = _preflight_checks(profile)
+        with _handle_signals(_raise_on_signal), _mounted_target(profile.target, device, log):
+            _run_rsync(profile, log)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Profile management (check, list, install, remove)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_root_dir(path: Path, mode: int) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, mode)
+    os.chown(path, 0, 0)
+
+
+def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(temp_path, mode)
+        os.chown(temp_path, 0, 0)
+        os.replace(temp_path, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temp_path.unlink()
+
+
+def _copy_atomic(source: Path, destination: Path, mode: int) -> None:
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise UdevRsyncError(f"cannot read {source}: {exc}") from exc
+    _write_atomic(destination, data, mode)
+
+
+def _render_unit(paths: SystemPaths) -> str:
+    return SERVICE_TEMPLATE.substitute(
+        profile_dir=paths.profile_dir,
+        python_bin=paths.python_bin,
+        runtime_path=paths.runtime_path,
+    )
+
+
+def _render_udev_rule(profile: Profile, paths: SystemPaths) -> str:
+    return UDEV_RULE_TEMPLATE.substitute(
+        app_name=APP_NAME,
+        profile=profile.name,
+        target_uuid=profile.target.uuid,
+        target_fstype=profile.target.fstype,
+        service_unit=paths.service_unit(profile.name),
+    )
+
+
+def _render_device_dropin(device_unit: str) -> str:
+    return DEVICE_DROPIN_TEMPLATE.substitute(device_unit=device_unit)
+
+
+def _reload_daemons() -> None:
+    _run_cmd(["systemctl", "daemon-reload"])
+    _run_cmd(["udevadm", "control", "--reload"])
+
+
+def _installed_profiles(paths: SystemPaths, *, exclude: str | None = None) -> list[Profile]:
+    if not paths.profile_dir.is_dir():
+        return []
+    profiles: list[Profile] = []
+    for path in sorted(paths.profile_dir.glob("*.toml")):
+        name = profile_name_from_path(path)
+        if name == exclude:
+            continue
+        profiles.append(load_profile(path, paths=paths))
+    return profiles
+
+
+def check_profile(
+    config_file: Path,
+    *,
+    paths: SystemPaths = DEFAULT_PATHS,
+    logger: logging.Logger | None = None,
+) -> Profile:
+    if not config_file.is_file():
+        raise UdevRsyncError(f"profile file not found: {config_file}")
+    profile = load_profile(config_file, paths=paths)
+    log = logger or logging.getLogger(APP_NAME)
+    log.info("profile %r is valid", profile.name)
+    log.info("source: %s (%s)", profile.source.path, profile.source.uuid)
+    log.info(
+        "target: %s (%s, options=%s) -> %s",
+        profile.target.uuid,
+        profile.target.fstype,
+        profile.target.mount_options_str,
+        profile.target.mount,
+    )
+    log.info("rsync: %s", " ".join(profile.rsync_args))
+    return profile
+
+
+def list_profiles(*, paths: SystemPaths = DEFAULT_PATHS) -> list[Profile]:
+    profiles = _installed_profiles(paths)
+    if not profiles:
+        print(f"No profiles installed in {paths.profile_dir}")
+        return profiles
+
+    has_systemctl = shutil.which("systemctl") is not None
+    for profile in profiles:
+        state = _unit_active_state(paths.service_unit(profile.name)) if has_systemctl else "unknown"
+        print(
+            f"{profile.name}\t[{state}]\t{profile.source.path} -> "
+            f"UUID={profile.target.uuid} ({profile.target.fstype}) @ {profile.target.mount}"
+        )
+    return profiles
+
+
+def install_profile(
+    config_file: Path,
+    *,
+    paths: SystemPaths = DEFAULT_PATHS,
+    source_script: Path | None = None,
+    logger: logging.Logger | None = None,
+) -> Profile:
+    _require_root()
+    _require_commands(INSTALL_COMMANDS)
+    if not config_file.is_file():
+        raise UdevRsyncError(f"profile file not found: {config_file}")
+
+    log = logger or logging.getLogger(APP_NAME)
+    profile = load_profile(config_file, paths=paths)
+
+    for existing in _installed_profiles(paths, exclude=profile.name):
+        if existing.target.uuid == profile.target.uuid:
+            raise UdevRsyncError(f"target UUID {profile.target.uuid} is already used by profile {existing.name!r}")
+        if existing.target.mount == profile.target.mount:
+            raise UdevRsyncError(
+                f"target mount point {profile.target.mount} is already used by profile {existing.name!r}"
+            )
+
+    service_unit = paths.service_unit(profile.name)
+    if _service_is_busy(service_unit) or _is_lock_held(paths.lock_path(profile.name)):
+        raise UdevRsyncError(f"{service_unit} is currently running; wait for it to finish before updating")
+    if query_mounts(mountpoint=profile.target.mount):
+        raise UdevRsyncError(f"target mount point is currently mounted: {profile.target.mount}")
+
+    # Resolve and render everything before modifying system files.
+    escaped = _run_cmd(
+        [
+            "systemd-escape",
+            "--path",
+            "--suffix=device",
+            f"/dev/disk/by-uuid/{profile.target.uuid}",
+        ]
+    )
+    device_unit = escaped.stdout.strip()
+    unit_text = _render_unit(paths)
+    rule_text = _render_udev_rule(profile, paths)
+    dropin_text = _render_device_dropin(device_unit)
+
+    script_src = (source_script or Path(__file__)).resolve()
+    if not script_src.is_file():
+        raise UdevRsyncError(f"cannot locate runtime script to install: {script_src}")
+
+    _ensure_root_dir(paths.profile_dir, 0o755)
+    _ensure_root_dir(paths.runtime_dir, 0o755)
+    paths.udev_rule_dir.mkdir(parents=True, exist_ok=True)
+    paths.systemd_unit_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_root_dir(profile.target.mount, 0o700)
+
+    if not (paths.runtime_path.exists() and paths.runtime_path.samefile(script_src)):
+        _copy_atomic(script_src, paths.runtime_path, 0o755)
+
+    config_dest = paths.profile_path(profile.name)
+    if not (config_dest.exists() and config_dest.samefile(config_file)):
+        _copy_atomic(config_file, config_dest, 0o644)
+
+    _write_atomic(paths.unit_template_path, unit_text.encode("utf-8"), 0o644)
+
+    rule_path = paths.udev_rule_path(profile.name)
+    _write_atomic(rule_path, rule_text.encode("utf-8"), 0o644)
+
+    dropin_dir = paths.dropin_dir(profile.name)
+    _ensure_root_dir(dropin_dir, 0o755)
+    _write_atomic(dropin_dir / "10-device.conf", dropin_text.encode("utf-8"), 0o644)
+
+    _reload_daemons()
+
+    log.info("installed profile %r", profile.name)
+    log.info("config: %s", config_dest)
+    log.info("udev rule: %s", rule_path)
+    log.info("mount point: %s", profile.target.mount)
+    log.info("test with: systemctl start %s", service_unit)
+    return profile
+
+
+def remove_profile(
+    profile_name: str,
+    *,
+    paths: SystemPaths = DEFAULT_PATHS,
+    logger: logging.Logger | None = None,
+) -> None:
+    _require_root()
+    _require_commands(REMOVE_COMMANDS)
+    validate_profile_name(profile_name)
+
+    log = logger or logging.getLogger(APP_NAME)
+    service_unit = paths.service_unit(profile_name)
+    if _service_is_busy(service_unit) or _is_lock_held(paths.lock_path(profile_name)):
+        raise UdevRsyncError(f"{service_unit} is currently running; wait for it to finish before removing")
+
+    config_path = paths.profile_path(profile_name)
+    if not config_path.is_file():
+        raise UdevRsyncError(f"profile is not installed: {profile_name}")
+
+    config_path.unlink()
+    paths.udev_rule_path(profile_name).unlink(missing_ok=True)
+    dropin_dir = paths.dropin_dir(profile_name)
+    (dropin_dir / "10-device.conf").unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        dropin_dir.rmdir()
+
+    remaining = sorted(paths.profile_dir.glob("*.toml")) if paths.profile_dir.is_dir() else []
+    if not remaining:
+        paths.unit_template_path.unlink(missing_ok=True)
+        paths.runtime_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            paths.runtime_dir.rmdir()
+
+    _reload_daemons()
+
+    log.info("removed profile %r", profile_name)
+    if not remaining:
+        log.info("removed shared runtime and unit template (no profiles remain)")
+    log.info("if the target disk is attached, unplug and replug it to clear existing udev properties")
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=Path(sys.argv[0]).name,
+        description="Mirror a source filesystem to a dedicated target disk via udev + systemd + rsync.",
+        epilog=(
+            "Target disks must already be formatted with target.fstype (default: xfs); "
+            "this tool never partitions or formats disks."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_check = subparsers.add_parser("check", help="validate a <profile>.toml file without modifying the system")
+    p_check.add_argument("profile_file", type=Path, help="path to <profile>.toml")
+
+    subparsers.add_parser("list", help="list installed profiles and their systemd state")
+
+    p_install = subparsers.add_parser("install", help="install or update a profile (requires root)")
+    p_install.add_argument("profile_file", type=Path, help="path to <profile>.toml")
+
+    p_remove = subparsers.add_parser(
+        "remove",
+        help="remove a profile; removes shared unit/runtime on last removal (requires root)",
+    )
+    p_remove.add_argument("profile", help="installed profile name")
+
+    p_run = subparsers.add_parser("run", help="run mirror for an installed profile (requires root)")
+    p_run.add_argument("profile", help="installed profile name")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(levelname)s: %(message)s")
+    args = build_parser().parse_args(argv)
+
+    logger = logging.getLogger(f"{APP_NAME}[{args.profile}]" if args.command == "run" else APP_NAME)
+    try:
+        match args.command:
+            case "check":
+                check_profile(args.profile_file, logger=logger)
+            case "list":
+                list_profiles()
+            case "install":
+                install_profile(args.profile_file, logger=logger)
+            case "remove":
+                remove_profile(args.profile, logger=logger)
+            case "run":
+                return run_profile(args.profile, logger=logger)
+    except (UdevRsyncError, OSError) as exc:
+        logger.error("%s", exc)
+        return exc.exit_code if isinstance(exc, UdevRsyncError) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
