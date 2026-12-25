@@ -201,6 +201,73 @@ class ProfileLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ur.ConfigError, "must not contain '--'"):
             ur.load_profile(cfg, paths=self.paths)
 
+    def test_rejects_unsafe_rsync_args_including_option_value_variants(self) -> None:
+        for bad_arg in (
+            "--remove-source-files",
+            "--remove-source-files=1",
+            "--remove-sent-files",
+            "--remove-sent-files=yes",
+        ):
+            with self.subTest(bad_arg=bad_arg):
+                cfg = _write_toml(
+                    self.root,
+                    "unsafe_rsync.toml",
+                    f"""
+                    [source]
+                    path = "/mnt/data"
+                    uuid = "{SRC_UUID}"
+
+                    [target]
+                    uuid = "{TGT_UUID}"
+
+                    [rsync]
+                    args = ["--archive", "{bad_arg}"]
+                    """,
+                )
+                with self.assertRaisesRegex(ur.ConfigError, "unsafe option"):
+                    ur.load_profile(cfg, paths=self.paths)
+
+    def test_has_delete_detection_variants(self) -> None:
+        delete_args = (
+            "--delete",
+            "--del",
+            "--delete-before",
+            "--delete-during",
+            "--delete-delay",
+            "--delete-after",
+            "--delete-excluded",
+            "--delete-missing-args",
+            "--delete=1",
+            "--del=1",
+        )
+        for arg in delete_args:
+            with self.subTest(arg=arg):
+                profile = ur.Profile(
+                    name="data",
+                    source=ur.SourceSpec(path=Path("/mnt/data"), uuid=SRC_UUID),
+                    target=ur.TargetSpec(
+                        uuid=TGT_UUID,
+                        fstype="xfs",
+                        mount=self.paths.default_mount("data"),
+                        mount_options=ur.DEFAULT_MOUNT_OPTIONS,
+                    ),
+                    rsync_args=("--archive", arg),
+                )
+                self.assertTrue(profile.has_delete)
+
+        non_delete_profile = ur.Profile(
+            name="data",
+            source=ur.SourceSpec(path=Path("/mnt/data"), uuid=SRC_UUID),
+            target=ur.TargetSpec(
+                uuid=TGT_UUID,
+                fstype="xfs",
+                mount=self.paths.default_mount("data"),
+                mount_options=ur.DEFAULT_MOUNT_OPTIONS,
+            ),
+            rsync_args=("--archive", "--max-delete=100", "--bwlimit=50000", "--stats"),
+        )
+        self.assertFalse(non_delete_profile.has_delete)
+
     def test_rejects_invalid_mount_options(self) -> None:
         cfg = _write_toml(
             self.root,
@@ -521,6 +588,202 @@ class InstallAndRemoveTests(unittest.TestCase):
         mode = stat.S_IMODE(self.paths.profile_path("secret").stat().st_mode)
         self.assertEqual(mode, 0o600)
 
+    def test_remove_refuses_when_target_mount_is_active(self) -> None:
+        cfg = _write_toml(
+            self.root,
+            "data.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            """,
+        )
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=self._mock_system_cmd),
+        ):
+            ur.install_profile(cfg, paths=self.paths, source_script=self.fake_script)
+
+        active = [
+            ur.MountInfo(
+                target=self.paths.default_mount("data"),
+                source="/dev/sdb1",
+                uuid=TGT_UUID,
+                fstype="xfs",
+            )
+        ]
+        commands: list[list[str]] = []
+
+        def track_cmd(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            commands.append(args)
+            return self._mock_system_cmd(args, **kwargs)
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur, "query_mounts", return_value=active),
+            mock.patch.object(ur, "_run_cmd", side_effect=track_cmd),
+            self.assertRaisesRegex(ur.UdevRsyncError, "still mounted"),
+        ):
+            ur.remove_profile("data", paths=self.paths)
+
+        self.assertTrue(self.paths.profile_path("data").is_file())
+        self.assertTrue(self.paths.udev_rule_path("data").is_file())
+        self.assertTrue((self.paths.dropin_dir("data") / "10-device.conf").is_file())
+        self.assertTrue(self.paths.unit_template_path.is_file())
+        self.assertTrue(self.paths.runtime_path.is_file())
+        self.assertTrue(self.paths.default_mount("data").is_dir())
+        self.assertFalse(any(cmd[0] == "umount" for cmd in commands))
+
+    def test_install_failure_rolls_back_fresh_install(self) -> None:
+        cfg = _write_toml(
+            self.root,
+            "data.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            """,
+        )
+        udev_attempts = 0
+
+        def fail_first_udev_reload(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal udev_attempts
+            if args == ["udevadm", "control", "--reload"]:
+                udev_attempts += 1
+                if udev_attempts == 1:
+                    raise ur.UdevRsyncError("command failed (udevadm control --reload): boom")
+            return self._mock_system_cmd(args)
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=fail_first_udev_reload),
+            self.assertRaisesRegex(ur.UdevRsyncError, "udevadm control --reload"),
+        ):
+            ur.install_profile(cfg, paths=self.paths, source_script=self.fake_script, logger=logging.getLogger("test"))
+
+        self.assertFalse(self.paths.profile_path("data").exists())
+        self.assertFalse(self.paths.runtime_path.exists())
+        self.assertFalse(self.paths.unit_template_path.exists())
+        self.assertFalse(self.paths.udev_rule_path("data").exists())
+        self.assertFalse(self.paths.dropin_dir("data").exists())
+        self.assertEqual(udev_attempts, 2)
+
+    def test_install_failure_restores_previous_files_on_update(self) -> None:
+        cfg_v1 = _write_toml(
+            self.root,
+            "data.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            """,
+        )
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=self._mock_system_cmd),
+        ):
+            ur.install_profile(cfg_v1, paths=self.paths, source_script=self.fake_script)
+
+        old_profile_text = self.paths.profile_path("data").read_text(encoding="utf-8")
+        old_rule_text = self.paths.udev_rule_path("data").read_text(encoding="utf-8")
+        old_runtime_text = self.paths.runtime_path.read_text(encoding="utf-8")
+
+        new_script = self.root / "udev_rsync_v2.py"
+        new_script.write_text("#!/usr/bin/python3 -B\n# v2\n", encoding="utf-8")
+        cfg_v2 = _write_toml(
+            self.root,
+            "data.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID_2}"
+
+            [notify]
+            command = ["apprise", "-b", "{{message}}"]
+            """,
+        )
+
+        real_write_atomic = ur._write_atomic
+
+        def fail_on_rule(path: Path, data: bytes, mode: int, *, uid: int = 0, gid: int = 0) -> None:
+            if path == self.paths.udev_rule_path("data") and TGT_UUID_2.encode("utf-8") in data:
+                raise OSError("No space left on device")
+            real_write_atomic(path, data, mode, uid=uid, gid=gid)
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=self._mock_system_cmd),
+            mock.patch.object(ur, "_write_atomic", side_effect=fail_on_rule),
+            self.assertRaisesRegex(OSError, "No space left on device"),
+        ):
+            ur.install_profile(cfg_v2, paths=self.paths, source_script=new_script, logger=logging.getLogger("test"))
+
+        self.assertEqual(self.paths.profile_path("data").read_text(encoding="utf-8"), old_profile_text)
+        self.assertEqual(stat.S_IMODE(self.paths.profile_path("data").stat().st_mode), 0o644)
+        self.assertEqual(self.paths.udev_rule_path("data").read_text(encoding="utf-8"), old_rule_text)
+        self.assertEqual(self.paths.runtime_path.read_text(encoding="utf-8"), old_runtime_text)
+
+    def test_install_incomplete_rollback_reports_modified_paths(self) -> None:
+        cfg = _write_toml(
+            self.root,
+            "data.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            """,
+        )
+        real_write_atomic = ur._write_atomic
+
+        def fail_on_rule(path: Path, data: bytes, mode: int, *, uid: int = 0, gid: int = 0) -> None:
+            if path == self.paths.udev_rule_path("data"):
+                raise OSError("disk full")
+            real_write_atomic(path, data, mode, uid=uid, gid=gid)
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=self._mock_system_cmd),
+            mock.patch.object(ur, "_write_atomic", side_effect=fail_on_rule),
+            mock.patch.object(
+                ur,
+                "_rollback_install",
+                return_value=([f"{self.paths.profile_path('data')}: permission denied"], None),
+            ),
+            self.assertRaisesRegex(ur.UdevRsyncError, "rollback incomplete.*paths that may remain modified"),
+        ):
+            ur.install_profile(cfg, paths=self.paths, source_script=self.fake_script, logger=logging.getLogger("test"))
+
 
 class RuntimeExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -626,8 +889,26 @@ class RuntimeExecutionTests(unittest.TestCase):
                 ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
             self.assertEqual(ctx.exception.exit_code, 23)
 
-    def test_rsync_exit_24_and_clean_unmount_succeeds(self) -> None:
+    def test_rsync_exit_24_fails_unmounts_and_preserves_exit_code(self) -> None:
+        _write_toml(
+            self.paths.profile_dir,
+            "data.toml",
+            f"""
+            [source]
+            path = "{self.source_dir}"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            mount = "{self.target_mount}"
+            spindown = true
+
+            [notify]
+            command = ["apprise", "-t", "{{status}}:{{exit_code}}", "-b", "{{message}}"]
+            """,
+        )
         mounted = False
+        notified: list[list[str]] = []
 
         def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
             if mountpoint == self.source_dir:
@@ -661,10 +942,97 @@ class RuntimeExecutionTests(unittest.TestCase):
             mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
             mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
+            mock.patch.object(ur, "_spindown_device") as spindown,
+            mock.patch.object(
+                ur.subprocess,
+                "run",
+                side_effect=lambda argv, **_kw: (notified.append(argv), _completed(argv))[1],
+            ),
+            self.assertRaises(ur.UdevRsyncError) as ctx,
         ):
-            rc = ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
-        self.assertEqual(rc, 0)
+            ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
+
+        self.assertEqual(ctx.exception.exit_code, 24)
+        self.assertIn("24", str(ctx.exception))
         self.assertFalse(mounted)
+        spindown.assert_not_called()
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(notified[0][2], "failure:24")
+        self.assertIn("exit 24", notified[0][4])
+
+    def test_mount_failure_does_not_unmount_existing_mount(self) -> None:
+        target = ur.TargetSpec(
+            uuid=TGT_UUID,
+            fstype="xfs",
+            mount=self.target_mount,
+            mount_options=ur.DEFAULT_MOUNT_OPTIONS,
+        )
+        concurrent_mount = [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
+        commands: list[list[str]] = []
+
+        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            commands.append(args)
+            if args[0] == "mount":
+                raise ur.UdevRsyncError("mount failed: already mounted")
+            return _completed(args)
+
+        with (
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", return_value=concurrent_mount),
+            self.assertRaisesRegex(ur.UdevRsyncError, "mount failed"),
+            ur._mounted_target(target, "/dev/sdb1", logging.getLogger("test")),
+        ):
+            self.fail("context body must not run when mount fails")
+
+        self.assertEqual([cmd[0] for cmd in commands], ["mount"])
+
+    def test_uuid_verification_failure_after_mount_unmounts_owned_device(self) -> None:
+        target = ur.TargetSpec(
+            uuid=TGT_UUID,
+            fstype="xfs",
+            mount=self.target_mount,
+            mount_options=ur.DEFAULT_MOUNT_OPTIONS,
+        )
+        commands: list[list[str]] = []
+        mounted = False
+
+        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal mounted
+            commands.append(args)
+            if args[0] == "mount":
+                mounted = True
+            elif args[0] == "umount":
+                mounted = False
+            return _completed(args)
+
+        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
+            if mountpoint == self.target_mount and mounted:
+                return [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID_2, fstype="xfs")]
+            return []
+
+        with (
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
+            self.assertRaisesRegex(ur.UdevRsyncError, "does not match profile target"),
+            ur._mounted_target(target, "/dev/sdb1", logging.getLogger("test")),
+        ):
+            self.fail("context body must not run when verification fails")
+
+        self.assertFalse(mounted)
+        self.assertEqual([cmd[0] for cmd in commands], ["mount", "sync", "umount"])
+
+        # Safety check: if a different device appears at the mountpoint, refuse to unmount it.
+        commands.clear()
+        other_device_mount = [ur.MountInfo(target=self.target_mount, source="/dev/sdc1", uuid=TGT_UUID_2, fstype="xfs")]
+        with (
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", return_value=other_device_mount),
+            self.assertRaisesRegex(ur.UdevRsyncError, "does not match profile target"),
+            ur._mounted_target(target, "/dev/sdb1", logging.getLogger("test")),
+        ):
+            self.fail("context body must not run when verification fails")
+
+        self.assertEqual([cmd[0] for cmd in commands], ["mount"])
 
     def test_signal_terminates_rsync_and_unmounts_under_sig_ign(self) -> None:
         mounted = False
@@ -771,11 +1139,90 @@ class SpindownAndNotifyTests(unittest.TestCase):
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
             mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "_active_swap_devices", return_value=set()),
         ):
             result = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
 
         self.assertTrue(result.spun_down)
         self.assertIn(["hdparm", "-y", "/dev/sdb"], calls)
+
+    def test_spindown_refuses_when_dependent_device_or_swap_is_active(self) -> None:
+        def lvm_holder(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["lsblk", "-J", "-d"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
+                )
+            if args[:3] == ["lsblk", "-J", "-l"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps(
+                        {
+                            "blockdevices": [
+                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+                                {"path": "/dev/sdb2", "type": "part", "mountpoint": None},
+                                {"path": "/dev/mapper/vg0-data", "type": "lvm", "mountpoint": None},
+                            ]
+                        }
+                    ),
+                )
+            raise AssertionError(f"unexpected command: {args}")
+
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=lvm_holder),
+            mock.patch.object(ur, "_active_swap_devices", return_value=set()),
+        ):
+            res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
+        self.assertFalse(res.spun_down)
+        self.assertIn("vg0-data", res.detail or "")
+
+        def unmounted_disk(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["lsblk", "-J", "-d"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
+                )
+            if args[:3] == ["lsblk", "-J", "-l"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps(
+                        {
+                            "blockdevices": [
+                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+                                {"path": "/dev/sdb2", "type": "part", "mountpoint": None},
+                            ]
+                        }
+                    ),
+                )
+            raise AssertionError(f"unexpected command: {args}")
+
+        swaps_file = self.root / "swaps"
+        swaps_file.write_text(
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+            "/dev/sdb2                               partition\t8388604\t\t0\t\t-2\n",
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=unmounted_disk),
+            mock.patch.object(ur, "PROC_SWAPS_PATH", swaps_file),
+        ):
+            res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
+        self.assertFalse(res.spun_down)
+        self.assertIn("/dev/sdb2", res.detail or "")
+
+        # When /proc/swaps cannot be inspected, spindown must skip conservatively.
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=unmounted_disk),
+            mock.patch.object(ur, "PROC_SWAPS_PATH", self.root / "missing-swaps"),
+        ):
+            res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
+        self.assertFalse(res.spun_down)
+        self.assertIn("cannot read", res.detail or "")
 
     def test_spindown_refuses_when_other_partition_mounted_or_unsupported_type(self) -> None:
         def mounted_sibling(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:

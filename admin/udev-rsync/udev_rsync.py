@@ -21,6 +21,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,8 +56,22 @@ VALID_NOTIFY_EVENTS = frozenset({"success", "failure"})
 
 RUNTIME_COMMANDS = ("rsync", "mount", "umount", "findmnt", "sync", "blkid")
 INSTALL_COMMANDS = ("systemctl", "udevadm", "systemd-escape", "findmnt")
-REMOVE_COMMANDS = ("systemctl", "udevadm")
+REMOVE_COMMANDS = ("systemctl", "udevadm", "findmnt")
 ACTIVE_UNIT_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+UNSAFE_RSYNC_OPTIONS = frozenset({"--remove-source-files", "--remove-sent-files"})
+RSYNC_DELETE_OPTIONS = frozenset(
+    {
+        "--del",
+        "--delete",
+        "--delete-before",
+        "--delete-during",
+        "--delete-delay",
+        "--delete-after",
+        "--delete-excluded",
+        "--delete-missing-args",
+    }
+)
+PROC_SWAPS_PATH = Path("/proc/swaps")
 
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -196,7 +211,11 @@ class Profile:
 
     @property
     def has_delete(self) -> bool:
-        return any(arg == "--delete" or arg.startswith("--delete-") or arg == "--del" for arg in self.rsync_args)
+        for arg in self.rsync_args:
+            option = arg.split("=", 1)[0]
+            if option in RSYNC_DELETE_OPTIONS or option.startswith("--delete-"):
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -275,6 +294,15 @@ def _parse_str_list(label: str, raw: object) -> tuple[str, ...]:
     if not isinstance(raw, list) or not raw or not all(isinstance(item, str) and item for item in raw):
         raise ConfigError(f"{label} must be a non-empty list of non-empty strings")
     return tuple(raw)
+
+
+def _validate_rsync_args(config_path: Path, rsync_args: tuple[str, ...]) -> None:
+    if "--" in rsync_args:
+        raise ConfigError(f"{config_path}: rsync.args must not contain '--'")
+    for arg in rsync_args:
+        option = arg.split("=", 1)[0]
+        if option in UNSAFE_RSYNC_OPTIONS:
+            raise ConfigError(f"{config_path}: rsync.args must not contain unsafe option {arg!r}")
 
 
 def _parse_notify(data: Mapping[str, Any], config_path: Path) -> NotifySpec | None:
@@ -382,8 +410,7 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
         _reject_unknown_keys(rsync_tbl, frozenset({"args"}), f"{config_path} [rsync]")
         if "args" in rsync_tbl:
             rsync_args = _parse_str_list(f"{config_path}: rsync.args", rsync_tbl["args"])
-            if "--" in rsync_args:
-                raise ConfigError(f"{config_path}: rsync.args must not contain '--'")
+            _validate_rsync_args(config_path, rsync_args)
         else:
             rsync_args = DEFAULT_RSYNC_ARGS
 
@@ -567,8 +594,24 @@ def _handle_signals(handler: Any) -> Generator[None, None, None]:
             signal.signal(sig, prev)
 
 
-def _unmount_target(target: TargetSpec, logger: logging.Logger) -> bool:
-    """Sync and unmount target.mount if it currently holds target.uuid."""
+def _same_device(left: str | None, right: str | None) -> bool:
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    try:
+        return Path(left).resolve(strict=False) == Path(right).resolve(strict=False)
+    except OSError:
+        return False
+
+
+def _unmount_target(
+    target: TargetSpec,
+    logger: logging.Logger,
+    *,
+    expected_source: str | None = None,
+) -> bool:
+    """Sync and unmount target.mount if it currently holds target.uuid (or expected_source)."""
     try:
         mounts = query_mounts(mountpoint=target.mount)
     except UdevRsyncError as exc:
@@ -577,9 +620,16 @@ def _unmount_target(target: TargetSpec, logger: logging.Logger) -> bool:
 
     if not mounts:
         return True
-    if len(mounts) != 1 or mounts[0].uuid != target.uuid:
+    if len(mounts) != 1:
         found = ", ".join(m.uuid or "unknown" for m in mounts)
         logger.warning("not unmounting unexpected filesystem at %s (UUID: %s)", target.mount, found)
+        return False
+
+    mount = mounts[0]
+    uuid_matches = mount.uuid == target.uuid
+    source_matches = expected_source is not None and _same_device(mount.source, expected_source)
+    if not uuid_matches and not source_matches:
+        logger.warning("not unmounting unexpected filesystem at %s (UUID: %s)", target.mount, mount.uuid or "unknown")
         return False
 
     ok = True
@@ -612,6 +662,8 @@ def _unmount_target(target: TargetSpec, logger: logging.Logger) -> bool:
 @contextmanager
 def _mounted_target(target: TargetSpec, device: str, logger: logging.Logger) -> Generator[None, None, None]:
     """Mount target device, verify mount identity, and guarantee sync+unmount on exit."""
+    mounted = False
+    verified = False
     try:
         logger.info("mounting %s (%s) at %s", device, target.uuid, target.mount)
         _run_cmd(
@@ -627,15 +679,18 @@ def _mounted_target(target: TargetSpec, device: str, logger: logging.Logger) -> 
             check=True,
             capture=False,
         )
+        mounted = True
 
         mounts = query_mounts(mountpoint=target.mount)
         if len(mounts) != 1 or mounts[0].uuid != target.uuid or mounts[0].fstype != target.fstype:
             raise UdevRsyncError(f"mounted filesystem at {target.mount} does not match profile target")
+        verified = True
 
         yield
     except BaseException:
-        with _handle_signals(signal.SIG_IGN):
-            _unmount_target(target, logger)
+        if mounted:
+            with _handle_signals(signal.SIG_IGN):
+                _unmount_target(target, logger, expected_source=None if verified else device)
         raise
     else:
         with _handle_signals(signal.SIG_IGN):
@@ -703,8 +758,11 @@ def _run_rsync(profile: Profile, logger: logging.Logger) -> int:
                 child.wait()
 
     if rc == 24:
-        logger.warning("rsync exited 24 (some source files vanished during transfer); treating as success")
-    elif rc != 0:
+        raise UdevRsyncError(
+            "rsync partial transfer: some source files vanished during transfer (exit code 24)",
+            exit_code=rc,
+        )
+    if rc != 0:
         raise UdevRsyncError(f"rsync failed with exit code {rc}", exit_code=rc)
     logger.info("mirror completed")
     return rc
@@ -734,6 +792,22 @@ def _lsblk_json(args: Sequence[str]) -> list[dict[str, Any]]:
     if not isinstance(devices, list):
         raise UdevRsyncError("unexpected lsblk JSON structure")
     return [entry for entry in devices if isinstance(entry, dict)]
+
+
+def _active_swap_devices(swaps_path: Path | None = None) -> set[str]:
+    """Return active swap device paths listed in /proc/swaps."""
+    path = PROC_SWAPS_PATH if swaps_path is None else swaps_path
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise UdevRsyncError(f"cannot read {path}: {exc}") from exc
+
+    devices: set[str] = set()
+    for line in lines[1:]:
+        fields = line.split()
+        if fields:
+            devices.add(fields[0])
+    return devices
 
 
 def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
@@ -777,14 +851,58 @@ def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
         logger.warning("skipping spindown for %s: %s", disk, exc)
         return SpindownResult(spun_down=False, detail=str(exc))
 
-    if not disk_entries or disk_entries[0].get("type") != "disk":
+    if not disk_entries or disk_entries[0].get("type") != "disk" or not _same_device(disk_entries[0].get("path"), disk):
         detail = f"resolved parent {disk} is not a whole disk"
         logger.warning("skipping spindown: %s", detail)
         return SpindownResult(spun_down=False, detail=detail)
 
-    active_mounts = [str(item["mountpoint"]) for item in disk_entries if item.get("mountpoint")]
+    disk_paths: list[str] = []
+    active_mounts: list[str] = []
+    dependents: list[str] = []
+    for index, item in enumerate(disk_entries):
+        item_path = item.get("path")
+        if not isinstance(item_path, str) or not item_path:
+            detail = f"incomplete lsblk output for {disk}"
+            logger.warning("skipping spindown: %s", detail)
+            return SpindownResult(spun_down=False, detail=detail)
+        disk_paths.append(item_path)
+
+        mountpoint = item.get("mountpoint")
+        if mountpoint:
+            active_mounts.append(str(mountpoint))
+        mountpoints = item.get("mountpoints")
+        if isinstance(mountpoints, list):
+            for mp in mountpoints:
+                if mp and str(mp) not in active_mounts:
+                    active_mounts.append(str(mp))
+
+        item_type = item.get("type")
+        if index > 0 and item_type != "part":
+            dependents.append(f"{item_path} ({item_type or 'unknown'})")
+        if item.get("children"):
+            dependents.append(f"{item_path} (children)")
+
     if active_mounts:
         detail = f"active mount(s) remain on {disk}: {', '.join(active_mounts)}"
+        logger.warning("refusing to spin down %s: %s", disk, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    if dependents:
+        detail = f"active dependent block device(s) remain on {disk}: {', '.join(dependents)}"
+        logger.warning("refusing to spin down %s: %s", disk, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    try:
+        active_swaps = _active_swap_devices()
+    except UdevRsyncError as exc:
+        logger.warning("skipping spindown for %s: %s", disk, exc)
+        return SpindownResult(spun_down=False, detail=str(exc))
+
+    matched_swaps = sorted(
+        swap_dev for swap_dev in active_swaps if any(_same_device(swap_dev, dev_path) for dev_path in disk_paths)
+    )
+    if matched_swaps:
+        detail = f"active swap device(s) remain on {disk}: {', '.join(matched_swaps)}"
         logger.warning("refusing to spin down %s: %s", disk, detail)
         return SpindownResult(spun_down=False, detail=detail)
 
@@ -880,9 +998,7 @@ def run_profile(
         try:
             device = _preflight_checks(profile)
             with _handle_signals(_raise_on_signal), _mounted_target(profile.target, device, log):
-                rsync_rc = _run_rsync(profile, log)
-                if rsync_rc == 24:
-                    warnings.append("some source files vanished during transfer (rsync exit 24)")
+                _run_rsync(profile, log)
 
             if profile.target.spindown:
                 spindown_res = _spindown_device(device, log)
@@ -947,7 +1063,7 @@ def _ensure_root_dir(path: Path, mode: int) -> None:
     os.chown(path, 0, 0)
 
 
-def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+def _write_atomic(path: Path, data: bytes, mode: int, *, uid: int = 0, gid: int = 0) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temp_path = Path(temp_name)
@@ -955,19 +1071,71 @@ def _write_atomic(path: Path, data: bytes, mode: int) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         os.chmod(temp_path, mode)
-        os.chown(temp_path, 0, 0)
+        os.chown(temp_path, uid, gid)
         os.replace(temp_path, path)
     finally:
         with contextlib.suppress(FileNotFoundError):
             temp_path.unlink()
 
 
-def _copy_atomic(source: Path, destination: Path, mode: int) -> None:
+@dataclass(frozen=True)
+class _FileBackup:
+    path: Path
+    existed: bool
+    data: bytes | None = None
+    mode: int = 0o644
+    uid: int = 0
+    gid: int = 0
+
+
+def _snapshot_file(path: Path, *, include_data: bool = True) -> _FileBackup:
     try:
-        data = source.read_bytes()
-    except OSError as exc:
-        raise UdevRsyncError(f"cannot read {source}: {exc}") from exc
-    _write_atomic(destination, data, mode)
+        st = path.stat()
+    except FileNotFoundError:
+        return _FileBackup(path=path, existed=False)
+    data = path.read_bytes() if include_data else None
+    return _FileBackup(
+        path=path,
+        existed=True,
+        data=data,
+        mode=stat.S_IMODE(st.st_mode),
+        uid=st.st_uid,
+        gid=st.st_gid,
+    )
+
+
+def _rollback_install(
+    backups: Sequence[_FileBackup],
+    created_dirs: Sequence[Path],
+    *,
+    reload_daemons: bool,
+) -> tuple[list[str], str | None]:
+    file_errors: list[str] = []
+    for backup in reversed(backups):
+        try:
+            if backup.existed:
+                if backup.data is not None:
+                    _write_atomic(backup.path, backup.data, backup.mode, uid=backup.uid, gid=backup.gid)
+                else:
+                    os.chmod(backup.path, backup.mode)
+                    os.chown(backup.path, backup.uid, backup.gid)
+            else:
+                backup.path.unlink(missing_ok=True)
+        except OSError as exc:
+            file_errors.append(f"{backup.path}: {exc}")
+
+    for directory in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+
+    reload_error: str | None = None
+    if reload_daemons:
+        try:
+            _reload_daemons()
+        except (UdevRsyncError, OSError) as exc:
+            reload_error = str(exc)
+
+    return file_errors, reload_error
 
 
 def _render_unit(paths: SystemPaths) -> str:
@@ -1098,6 +1266,8 @@ def install_profile(
         ]
     )
     device_unit = escaped.stdout.strip()
+    if not device_unit:
+        raise UdevRsyncError("systemd-escape returned an empty device unit name")
     unit_text = _render_unit(paths)
     rule_text = _render_udev_rule(profile, paths)
     dropin_text = _render_device_dropin(device_unit)
@@ -1106,33 +1276,86 @@ def install_profile(
     if not script_src.is_file():
         raise UdevRsyncError(f"cannot locate runtime script to install: {script_src}")
 
-    _ensure_root_dir(paths.profile_dir, 0o755)
-    _ensure_root_dir(paths.runtime_dir, 0o755)
-    paths.udev_rule_dir.mkdir(parents=True, exist_ok=True)
-    paths.systemd_unit_dir.mkdir(parents=True, exist_ok=True)
-    _ensure_root_dir(profile.target.mount, 0o700)
-
-    if not (paths.runtime_path.exists() and paths.runtime_path.samefile(script_src)):
-        _copy_atomic(script_src, paths.runtime_path, 0o755)
+    update_runtime = not (paths.runtime_path.exists() and paths.runtime_path.samefile(script_src))
+    try:
+        script_bytes = script_src.read_bytes() if update_runtime else None
+    except OSError as exc:
+        raise UdevRsyncError(f"cannot read {script_src}: {exc}") from exc
 
     config_dest = paths.profile_path(profile.name)
+    update_config = not (config_dest.exists() and config_dest.samefile(config_file))
+    try:
+        config_bytes = config_file.read_bytes() if update_config else None
+    except OSError as exc:
+        raise UdevRsyncError(f"cannot read {config_file}: {exc}") from exc
+
     profile_mode = 0o600 if profile.notify is not None else 0o644
-    if not (config_dest.exists() and config_dest.samefile(config_file)):
-        _copy_atomic(config_file, config_dest, profile_mode)
-    else:
-        os.chmod(config_dest, profile_mode)
-        os.chown(config_dest, 0, 0)
-
-    _write_atomic(paths.unit_template_path, unit_text.encode("utf-8"), 0o644)
-
     rule_path = paths.udev_rule_path(profile.name)
-    _write_atomic(rule_path, rule_text.encode("utf-8"), 0o644)
-
     dropin_dir = paths.dropin_dir(profile.name)
-    _ensure_root_dir(dropin_dir, 0o755)
-    _write_atomic(dropin_dir / "10-device.conf", dropin_text.encode("utf-8"), 0o644)
+    dropin_path = dropin_dir / "10-device.conf"
 
-    _reload_daemons()
+    backups: list[_FileBackup] = []
+    created_dirs: list[Path] = []
+    daemon_reload_attempted = False
+
+    try:
+        runtime_dir_existed = paths.runtime_dir.exists()
+        dropin_dir_existed = dropin_dir.exists()
+
+        _ensure_root_dir(paths.profile_dir, 0o755)
+        _ensure_root_dir(paths.runtime_dir, 0o755)
+        if not runtime_dir_existed:
+            created_dirs.append(paths.runtime_dir)
+        paths.udev_rule_dir.mkdir(parents=True, exist_ok=True)
+        paths.systemd_unit_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_root_dir(profile.target.mount, 0o700)
+
+        if script_bytes is not None:
+            backups.append(_snapshot_file(paths.runtime_path))
+            _write_atomic(paths.runtime_path, script_bytes, 0o755)
+
+        if config_bytes is not None:
+            backups.append(_snapshot_file(config_dest))
+            _write_atomic(config_dest, config_bytes, profile_mode)
+        else:
+            backups.append(_snapshot_file(config_dest, include_data=False))
+            os.chmod(config_dest, profile_mode)
+            os.chown(config_dest, 0, 0)
+
+        backups.append(_snapshot_file(paths.unit_template_path))
+        _write_atomic(paths.unit_template_path, unit_text.encode("utf-8"), 0o644)
+
+        backups.append(_snapshot_file(rule_path))
+        _write_atomic(rule_path, rule_text.encode("utf-8"), 0o644)
+
+        _ensure_root_dir(dropin_dir, 0o755)
+        if not dropin_dir_existed:
+            created_dirs.append(dropin_dir)
+        backups.append(_snapshot_file(dropin_path))
+        _write_atomic(dropin_path, dropin_text.encode("utf-8"), 0o644)
+
+        daemon_reload_attempted = True
+        _reload_daemons()
+    except (UdevRsyncError, OSError) as exc:
+        if backups or created_dirs or daemon_reload_attempted:
+            file_errors, reload_error = _rollback_install(backups, created_dirs, reload_daemons=daemon_reload_attempted)
+            if file_errors:
+                touched = ", ".join(str(backup.path) for backup in backups) or "none"
+                reload_note = f"; daemon reload failed: {reload_error}" if reload_error else ""
+                raise UdevRsyncError(
+                    f"installation of profile {profile.name!r} failed ({exc}); "
+                    f"rollback incomplete ({'; '.join(file_errors)}{reload_note}); "
+                    f"paths that may remain modified: {touched}"
+                ) from exc
+            if reload_error:
+                raise UdevRsyncError(
+                    f"installation of profile {profile.name!r} failed ({exc}); "
+                    f"modified files were rolled back, but daemon reload failed ({reload_error})"
+                ) from exc
+            log.warning(
+                "installation of profile %r failed; rolled back %d modified file(s)", profile.name, len(backups)
+            )
+        raise
 
     if profile.target.spindown and shutil.which("hdparm") is None:
         log.warning("target.spindown is enabled, but 'hdparm' was not found in PATH")
@@ -1165,6 +1388,15 @@ def remove_profile(
     config_path = paths.profile_path(profile_name)
     if not config_path.is_file():
         raise UdevRsyncError(f"profile is not installed: {profile_name}")
+
+    profile = load_profile(config_path, paths=paths)
+    active_mounts = query_mounts(mountpoint=profile.target.mount)
+    if active_mounts:
+        sources = ", ".join(m.source or m.uuid or "unknown" for m in active_mounts)
+        raise UdevRsyncError(
+            f"target mount point {profile.target.mount} is still mounted ({sources}); "
+            f"unmount it before removing profile {profile_name!r}"
+        )
 
     config_path.unlink()
     paths.udev_rule_path(profile_name).unlink(missing_ok=True)

@@ -116,14 +116,14 @@ sudo ./udev_rsync.py remove data
 ## 安全行为
 
 - 目标盘按 UUID 识别；`UDISKS_IGNORE=1` 在 `add|change` 上均生效，防止 udisks 在挂载或卸载后抢挂。
-- 运行前检查 `source.path` 确实是单一挂载点且 UUID 匹配；含 `--delete` / `--del` 参数时若源目录为空则拒绝执行。
+- 运行前检查 `source.path` 确实是单一挂载点且 UUID 匹配；含 `--delete` / `--del` 等删除参数时若源目录为空则拒绝执行；配置校验会拒绝 `--remove-source-files` / `--remove-sent-files` 等会删除源端数据的参数。
 - 通过 `blkid` 校验目标 UUID 唯一对应一块设备（防止克隆盘重复 UUID 误挂）且文件系统类型匹配；若设备或挂载点已被挂载则拒绝执行。
-- 挂载后通过 `findmnt -J` 二次核对挂载点的 UUID 与文件系统类型。
+- 挂载后通过 `findmnt -J` 二次核对挂载点的 UUID 与文件系统类型；仅清理本次执行挂载的文件系统，挂载失败时不会误卸其他进程的挂载。
 - `fcntl.flock` 防止重复 udev 事件并发执行；重复触发会记录日志并跳过。
-- `install` / `remove` 通过 `systemctl show -p ActiveState`（覆盖 `Type=oneshot` 的 `activating`/`deactivating` 状态）与 `flock` 双重拦截运行中的任务。
+- `install` / `remove` 通过 `systemctl show -p ActiveState`（覆盖 `Type=oneshot` 的 `activating`/`deactivating` 状态）与 `flock` 双重拦截运行中的任务；`remove` 还会拦截目标挂载点仍处于挂载状态的 profile，要求操作者先手动卸载；`install` 中途失败时会尽力回滚本次新建或替换的文件。
 - 收到 `SIGINT`/`SIGTERM`/`SIGHUP` 或发生异常时，先终止 `rsync` 子进程，再在屏蔽信号状态下执行 `sync -f` 和 `umount`（最多重试 3 次，不使用 `umount -l`）；正常同步完成后若卸载失败则返回失败。
-- `rsync` 退出码 `24`（同步过程中有源文件消失）按 warning 处理，其余非零退出码视为失败。
-- 开启 `target.spindown = true` 时，仅在同步成功且卸载完成后执行：先通过 `lsblk` 解析父整盘并确认该盘所有分区均未挂载，再以 best-effort 方式执行 `hdparm -y`；停转失败只记录 warning，不覆盖同步结果。
+- `rsync` 所有非零退出码（包括退出码 `24`：同步过程中有源文件消失）均视为失败并保留原始退出码，不按完全成功上报。
+- 开启 `target.spindown = true` 时，仅在同步成功且卸载完成后执行：先通过 `lsblk` 和 `/proc/swaps` 确认父整盘及其分区均无挂载、活跃 swap 或依赖块设备（如 LVM/LUKS/RAID），再以 best-effort 方式执行 `hdparm -y`；无法确认安全或停转失败只记录 warning，不覆盖同步结果。
 - `[notify]` 钩子在 `sync` + `umount`（以及可选 `spindown`）之后以 best-effort 方式执行，超时或失败只记 warning，不影响服务退出码；因锁冲突跳过的重复触发不会发送通知。
 - 目标文件系统根目录就是镜像目标，默认含 `--delete`，目标盘应专用于该 profile，不要混放其他数据。
 
