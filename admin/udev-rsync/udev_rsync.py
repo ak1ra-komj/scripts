@@ -472,23 +472,38 @@ def _run_cmd(
 
 def query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[MountInfo]:
     """Query active mounts via findmnt --json."""
-    cmd = ["findmnt", "-J", "-o", "TARGET,SOURCE,UUID,FSTYPE"]
+    cmd = ["findmnt", "-J", "-l", "-o", "TARGET,SOURCE,UUID,FSTYPE"]
     if mountpoint is not None:
         cmd.extend(["--mountpoint", str(mountpoint)])
     if source is not None:
         cmd.extend(["--source", source])
 
     result = _run_cmd(cmd, check=False)
-    if result.returncode != 0 or not result.stdout.strip():
+    stdout = (result.stdout or "").strip()
+    stderr = (result.stderr or "").strip()
+
+    # util-linux findmnt exits 1 with empty stdout/stderr when no mount matches.
+    if result.returncode == 1 and not stdout and not stderr:
         return []
+    if result.returncode != 0:
+        detail = stderr or stdout or f"exit code {result.returncode}"
+        raise UdevRsyncError(f"findmnt failed ({' '.join(cmd)}): {detail}")
+    if not stdout:
+        raise UdevRsyncError(f"findmnt returned empty output ({' '.join(cmd)})")
 
     try:
-        payload = json.loads(result.stdout)
+        payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise UdevRsyncError(f"failed to parse findmnt output: {exc}") from exc
 
+    filesystems = payload.get("filesystems") if isinstance(payload, dict) else None
+    if not isinstance(filesystems, list):
+        raise UdevRsyncError("unexpected findmnt JSON structure")
+
     mounts: list[MountInfo] = []
-    for entry in payload.get("filesystems", []):
+    for entry in filesystems:
+        if not isinstance(entry, dict):
+            continue
         target = entry.get("target")
         if not isinstance(target, str):
             continue
@@ -846,7 +861,7 @@ def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
         return SpindownResult(spun_down=False, detail=detail)
 
     try:
-        disk_entries = _lsblk_json(["-l", "-o", "PATH,TYPE,MOUNTPOINT", disk])
+        disk_entries = _lsblk_json(["-l", "-o", "PATH,TYPE,MOUNTPOINTS", disk])
     except UdevRsyncError as exc:
         logger.warning("skipping spindown for %s: %s", disk, exc)
         return SpindownResult(spun_down=False, detail=str(exc))
@@ -1061,6 +1076,32 @@ def _ensure_root_dir(path: Path, mode: int) -> None:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, mode)
     os.chown(path, 0, 0)
+
+
+def _missing_dirs(path: Path) -> list[Path]:
+    """Return path and any missing ancestor directories in top-down creation order."""
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    missing.reverse()
+    return missing
+
+
+def _ensure_tracked_dir(path: Path, created_dirs: list[Path], *, mode: int | None = None) -> None:
+    missing = _missing_dirs(path)
+    try:
+        if mode is not None:
+            _ensure_root_dir(path, mode)
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+    finally:
+        for directory in missing:
+            if directory.exists() and directory not in created_dirs:
+                created_dirs.append(directory)
 
 
 def _write_atomic(path: Path, data: bytes, mode: int, *, uid: int = 0, gid: int = 0) -> None:
@@ -1299,16 +1340,11 @@ def install_profile(
     daemon_reload_attempted = False
 
     try:
-        runtime_dir_existed = paths.runtime_dir.exists()
-        dropin_dir_existed = dropin_dir.exists()
-
-        _ensure_root_dir(paths.profile_dir, 0o755)
-        _ensure_root_dir(paths.runtime_dir, 0o755)
-        if not runtime_dir_existed:
-            created_dirs.append(paths.runtime_dir)
-        paths.udev_rule_dir.mkdir(parents=True, exist_ok=True)
-        paths.systemd_unit_dir.mkdir(parents=True, exist_ok=True)
-        _ensure_root_dir(profile.target.mount, 0o700)
+        _ensure_tracked_dir(paths.profile_dir, created_dirs, mode=0o755)
+        _ensure_tracked_dir(paths.runtime_dir, created_dirs, mode=0o755)
+        _ensure_tracked_dir(paths.udev_rule_dir, created_dirs)
+        _ensure_tracked_dir(paths.systemd_unit_dir, created_dirs)
+        _ensure_tracked_dir(profile.target.mount, created_dirs, mode=0o700)
 
         if script_bytes is not None:
             backups.append(_snapshot_file(paths.runtime_path))
@@ -1328,9 +1364,7 @@ def install_profile(
         backups.append(_snapshot_file(rule_path))
         _write_atomic(rule_path, rule_text.encode("utf-8"), 0o644)
 
-        _ensure_root_dir(dropin_dir, 0o755)
-        if not dropin_dir_existed:
-            created_dirs.append(dropin_dir)
+        _ensure_tracked_dir(dropin_dir, created_dirs, mode=0o755)
         backups.append(_snapshot_file(dropin_path))
         _write_atomic(dropin_path, dropin_text.encode("utf-8"), 0o644)
 
@@ -1395,6 +1429,14 @@ def remove_profile(
         sources = ", ".join(m.source or m.uuid or "unknown" for m in active_mounts)
         raise UdevRsyncError(
             f"target mount point {profile.target.mount} is still mounted ({sources}); "
+            f"unmount it before removing profile {profile_name!r}"
+        )
+
+    uuid_mounts = query_mounts(source=f"UUID={profile.target.uuid}")
+    if uuid_mounts:
+        targets = ", ".join(str(m.target) for m in uuid_mounts)
+        raise UdevRsyncError(
+            f"target filesystem {profile.target.uuid} is still mounted at {targets}; "
             f"unmount it before removing profile {profile_name!r}"
         )
 
