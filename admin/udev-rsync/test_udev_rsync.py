@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +44,79 @@ def _completed(
     args: list[str], *, returncode: int = 0, stdout: str = "", stderr: str = ""
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class _FakeMountSystem:
+    """Stateful fake for query_mounts/_run_cmd driven runtime tests."""
+
+    def __init__(
+        self,
+        source_dir: Path,
+        target_mount: Path,
+        *,
+        target_device: str = "/dev/sdb1",
+        umount_returncode: int = 0,
+    ) -> None:
+        self.source_dir = source_dir
+        self.target_mount = target_mount
+        self.target_device = target_device
+        self.umount_returncode = umount_returncode
+        self.mounted = False
+
+    def query_mounts(self, *, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
+        if mountpoint == self.source_dir:
+            return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
+        if mountpoint == self.target_mount or (source == self.target_device and self.mounted):
+            if not self.mounted:
+                return []
+            return [ur.MountInfo(target=self.target_mount, source=self.target_device, uuid=TGT_UUID, fstype="xfs")]
+        return []
+
+    def run_cmd(self, args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "mount":
+            self.mounted = True
+        elif args[0] == "umount":
+            if self.umount_returncode:
+                return _completed(args, returncode=self.umount_returncode)
+            self.mounted = False
+        return _completed(args)
+
+
+def _spindown_lsblk_handler(
+    disk_entries: list[dict[str, object]],
+    *,
+    device_entries: list[dict[str, object]] | None = None,
+    calls: list[list[str]] | None = None,
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    if device_entries is None:
+        device_entries = [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]
+
+    def handler(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if calls is not None:
+            calls.append(list(args))
+        if args[:3] == ["lsblk", "-J", "-d"]:
+            return _completed(args, stdout=json.dumps({"blockdevices": device_entries}))
+        if args[:3] == ["lsblk", "-J", "-l"]:
+            return _completed(args, stdout=json.dumps({"blockdevices": disk_entries}))
+        return _completed(args)
+
+    return handler
+
+
+class _RuntimeTestBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.paths = _make_paths(self.root)
+        self.source_dir = self.root / "src"
+        self.source_dir.mkdir()
+        (self.source_dir / "file.txt").write_text("hello", encoding="utf-8")
+        self.target_mount = self.paths.default_mount("data")
+        self.target_mount.mkdir(parents=True)
+        self.paths.profile_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
 
 
 class ProfileLoadingTests(unittest.TestCase):
@@ -914,17 +988,9 @@ class InstallAndRemoveTests(unittest.TestCase):
             ur.install_profile(cfg, paths=self.paths, source_script=self.fake_script, logger=logging.getLogger("test"))
 
 
-class RuntimeExecutionTests(unittest.TestCase):
+class RuntimeExecutionTests(_RuntimeTestBase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.paths = _make_paths(self.root)
-        self.source_dir = self.root / "src"
-        self.source_dir.mkdir()
-        (self.source_dir / "file.txt").write_text("hello", encoding="utf-8")
-        self.target_mount = self.paths.default_mount("data")
-        self.target_mount.mkdir(parents=True)
-        self.paths.profile_dir.mkdir(parents=True)
+        super().setUp()
         _write_toml(
             self.paths.profile_dir,
             "data.toml",
@@ -938,9 +1004,6 @@ class RuntimeExecutionTests(unittest.TestCase):
             mount = "{self.target_mount}"
             """,
         )
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
 
     def test_duplicate_trigger_skips_when_lock_is_held(self) -> None:
         lock_path = self.paths.lock_path("data")
@@ -968,39 +1031,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertFalse(ur._is_lock_held(lock_path))
 
     def test_rsync_failure_still_unmounts_and_preserves_exit_code(self) -> None:
-        mounted = False
-
-        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
-            if mountpoint == self.source_dir:
-                return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
-            if source == "/dev/sdb1":
-                return (
-                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
-                    if mounted
-                    else []
-                )
-            if mountpoint == self.target_mount:
-                return (
-                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
-                    if mounted
-                    else []
-                )
-            return []
-
-        def fake_run_cmd(
-            args: list[str], *, check: bool = True, capture: bool = True
-        ) -> subprocess.CompletedProcess[str]:
-            nonlocal mounted
-            if args[0] == "mount":
-                mounted = True
-                return _completed(args)
-            if args[0] == "sync":
-                return _completed(args)
-            if args[0] == "umount":
-                # Even if umount fails, original rsync error must not be masked.
-                return _completed(args, returncode=1)
-            return _completed(args)
-
+        system = _FakeMountSystem(self.source_dir, self.target_mount, umount_returncode=1)
         fake_popen = mock.MagicMock()
         fake_popen.wait.return_value = 23
         fake_popen.poll.return_value = 23
@@ -1009,8 +1040,8 @@ class RuntimeExecutionTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=system.run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             mock.patch.object(ur.time, "sleep"),
         ):
@@ -1036,30 +1067,8 @@ class RuntimeExecutionTests(unittest.TestCase):
             command = ["apprise", "-t", "{{status}}:{{exit_code}}", "-b", "{{message}}"]
             """,
         )
-        mounted = False
+        system = _FakeMountSystem(self.source_dir, self.target_mount)
         notified: list[list[str]] = []
-
-        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
-            if mountpoint == self.source_dir:
-                return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
-            if mountpoint == self.target_mount:
-                return (
-                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
-                    if mounted
-                    else []
-                )
-            return []
-
-        def fake_run_cmd(
-            args: list[str], *, check: bool = True, capture: bool = True
-        ) -> subprocess.CompletedProcess[str]:
-            nonlocal mounted
-            if args[0] == "mount":
-                mounted = True
-            elif args[0] == "umount":
-                mounted = False
-            return _completed(args)
-
         fake_popen = mock.MagicMock()
         fake_popen.wait.return_value = 24
         fake_popen.poll.return_value = 24
@@ -1068,8 +1077,8 @@ class RuntimeExecutionTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=system.run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             mock.patch.object(ur, "_spindown_device") as spindown,
             mock.patch.object(
@@ -1083,7 +1092,7 @@ class RuntimeExecutionTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.exit_code, 24)
         self.assertIn("24", str(ctx.exception))
-        self.assertFalse(mounted)
+        self.assertFalse(system.mounted)
         spindown.assert_not_called()
         self.assertEqual(len(notified), 1)
         self.assertEqual(notified[0][2], "failure:24")
@@ -1164,30 +1173,14 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in commands], ["mount"])
 
     def test_signal_terminates_rsync_and_unmounts_under_sig_ign(self) -> None:
-        mounted = False
+        system = _FakeMountSystem(self.source_dir, self.target_mount)
         unmount_sigterm_handler: object = None
 
-        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
-            if mountpoint == self.source_dir:
-                return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
-            if mountpoint == self.target_mount:
-                return (
-                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
-                    if mounted
-                    else []
-                )
-            return []
-
-        def fake_run_cmd(
-            args: list[str], *, check: bool = True, capture: bool = True
-        ) -> subprocess.CompletedProcess[str]:
-            nonlocal mounted, unmount_sigterm_handler
-            if args[0] == "mount":
-                mounted = True
-            elif args[0] == "umount":
+        def track_umount_signal(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal unmount_sigterm_handler
+            if args[0] == "umount":
                 unmount_sigterm_handler = signal.getsignal(signal.SIGTERM)
-                mounted = False
-            return _completed(args)
+            return system.run_cmd(args, **kwargs)
 
         fake_popen = mock.MagicMock()
         fake_popen.wait.side_effect = [SystemExit(143), 0]
@@ -1197,8 +1190,8 @@ class RuntimeExecutionTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=track_umount_signal),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             self.assertRaises(SystemExit) as ctx,
         ):
@@ -1207,7 +1200,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 143)
         fake_popen.terminate.assert_called_once()
         self.assertEqual(unmount_sigterm_handler, signal.SIG_IGN)
-        self.assertFalse(mounted)
+        self.assertFalse(system.mounted)
 
     def test_unmount_refuses_unexpected_uuid(self) -> None:
         target = ur.TargetSpec(
@@ -1226,48 +1219,17 @@ class RuntimeExecutionTests(unittest.TestCase):
         run_cmd.assert_not_called()
 
 
-class SpindownAndNotifyTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.paths = _make_paths(self.root)
-        self.source_dir = self.root / "src"
-        self.source_dir.mkdir()
-        (self.source_dir / "file.txt").write_text("hello", encoding="utf-8")
-        self.target_mount = self.paths.default_mount("data")
-        self.target_mount.mkdir(parents=True)
-        self.paths.profile_dir.mkdir(parents=True)
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
+class SpindownAndNotifyTests(_RuntimeTestBase):
     def test_spindown_resolves_parent_disk_and_checks_mounts(self) -> None:
         calls: list[list[str]] = []
-
-        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            calls.append(args)
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
-                )
-            if args[:3] == ["lsblk", "-J", "-l"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {
-                            "blockdevices": [
-                                {"path": "/dev/sdb", "type": "disk", "mountpoints": [None]},
-                                {"path": "/dev/sdb1", "type": "part", "mountpoints": [None]},
-                            ]
-                        }
-                    ),
-                )
-            return _completed(args)
+        disk_entries = [
+            {"path": "/dev/sdb", "type": "disk", "mountpoints": [None]},
+            {"path": "/dev/sdb1", "type": "part", "mountpoints": [None]},
+        ]
 
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "_run_cmd", side_effect=_spindown_lsblk_handler(disk_entries, calls=calls)),
             mock.patch.object(ur, "_active_swap_devices", return_value=set()),
         ):
             result = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
@@ -1277,33 +1239,13 @@ class SpindownAndNotifyTests(unittest.TestCase):
         self.assertIn(["hdparm", "-y", "/dev/sdb"], calls)
 
     def test_spindown_refuses_when_mountpoints_list_contains_active_mount(self) -> None:
-        def multi_mount(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
-                )
-            if args[:3] == ["lsblk", "-J", "-l"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {
-                            "blockdevices": [
-                                {"path": "/dev/sdb", "type": "disk", "mountpoints": [None]},
-                                {
-                                    "path": "/dev/sdb1",
-                                    "type": "part",
-                                    "mountpoints": [None, "/mnt/bind-a", "/mnt/bind-b"],
-                                },
-                            ]
-                        }
-                    ),
-                )
-            raise AssertionError(f"unexpected command: {args}")
-
+        disk_entries = [
+            {"path": "/dev/sdb", "type": "disk", "mountpoints": [None]},
+            {"path": "/dev/sdb1", "type": "part", "mountpoints": [None, "/mnt/bind-a", "/mnt/bind-b"]},
+        ]
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
-            mock.patch.object(ur, "_run_cmd", side_effect=multi_mount),
+            mock.patch.object(ur, "_run_cmd", side_effect=_spindown_lsblk_handler(disk_entries)),
             mock.patch.object(ur, "_active_swap_devices", return_value=set()),
         ):
             res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
@@ -1312,58 +1254,25 @@ class SpindownAndNotifyTests(unittest.TestCase):
         self.assertIn("/mnt/bind-b", res.detail or "")
 
     def test_spindown_refuses_when_dependent_device_or_swap_is_active(self) -> None:
-        def lvm_holder(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
-                )
-            if args[:3] == ["lsblk", "-J", "-l"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {
-                            "blockdevices": [
-                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
-                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
-                                {"path": "/dev/sdb2", "type": "part", "mountpoint": None},
-                                {"path": "/dev/mapper/vg0-data", "type": "lvm", "mountpoint": None},
-                            ]
-                        }
-                    ),
-                )
-            raise AssertionError(f"unexpected command: {args}")
-
+        disk_entries = [
+            {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+            {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+            {"path": "/dev/sdb2", "type": "part", "mountpoint": None},
+        ]
+        lvm_entries = [
+            *disk_entries,
+            {"path": "/dev/mapper/vg0-data", "type": "lvm", "mountpoint": None},
+        ]
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
-            mock.patch.object(ur, "_run_cmd", side_effect=lvm_holder),
+            mock.patch.object(ur, "_run_cmd", side_effect=_spindown_lsblk_handler(lvm_entries)),
             mock.patch.object(ur, "_active_swap_devices", return_value=set()),
         ):
             res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
         self.assertFalse(res.spun_down)
         self.assertIn("vg0-data", res.detail or "")
 
-        def unmounted_disk(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
-                )
-            if args[:3] == ["lsblk", "-J", "-l"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {
-                            "blockdevices": [
-                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
-                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
-                                {"path": "/dev/sdb2", "type": "part", "mountpoint": None},
-                            ]
-                        }
-                    ),
-                )
-            raise AssertionError(f"unexpected command: {args}")
-
+        unmounted_disk = _spindown_lsblk_handler(disk_entries)
         swaps_file = self.root / "swaps"
         swaps_file.write_text(
             "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
@@ -1390,48 +1299,26 @@ class SpindownAndNotifyTests(unittest.TestCase):
         self.assertIn("cannot read", res.detail or "")
 
     def test_spindown_refuses_when_other_partition_mounted_or_unsupported_type(self) -> None:
-        def mounted_sibling(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
-                )
-            if args[:3] == ["lsblk", "-J", "-l"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {
-                            "blockdevices": [
-                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
-                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
-                                {"path": "/dev/sdb2", "type": "part", "mountpoint": "/mnt/other"},
-                            ]
-                        }
-                    ),
-                )
-            raise AssertionError(f"unexpected command: {args}")
-
+        disk_entries = [
+            {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+            {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+            {"path": "/dev/sdb2", "type": "part", "mountpoint": "/mnt/other"},
+        ]
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
-            mock.patch.object(ur, "_run_cmd", side_effect=mounted_sibling),
+            mock.patch.object(ur, "_run_cmd", side_effect=_spindown_lsblk_handler(disk_entries)),
         ):
             res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
         self.assertFalse(res.spun_down)
         self.assertIn("/mnt/other", res.detail or "")
 
-        def crypt_device(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            if args[:3] == ["lsblk", "-J", "-d"]:
-                return _completed(
-                    args,
-                    stdout=json.dumps(
-                        {"blockdevices": [{"path": "/dev/mapper/crypt", "pkname": "sdb1", "type": "crypt"}]}
-                    ),
-                )
-            raise AssertionError(f"unexpected command: {args}")
-
+        crypt_handler = _spindown_lsblk_handler(
+            [],
+            device_entries=[{"path": "/dev/mapper/crypt", "pkname": "sdb1", "type": "crypt"}],
+        )
         with (
             mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
-            mock.patch.object(ur, "_run_cmd", side_effect=crypt_device),
+            mock.patch.object(ur, "_run_cmd", side_effect=crypt_handler),
         ):
             res = ur._spindown_device("/dev/mapper/crypt", logging.getLogger("test"))
         self.assertFalse(res.spun_down)
@@ -1536,28 +1423,8 @@ class SpindownAndNotifyTests(unittest.TestCase):
         )
 
         # Case 1: success triggers spindown and success notification.
-        mounted = False
+        system = _FakeMountSystem(self.source_dir, self.target_mount)
         notified: list[list[str]] = []
-
-        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
-            if mountpoint == self.source_dir:
-                return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
-            if mountpoint == self.target_mount:
-                return (
-                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
-                    if mounted
-                    else []
-                )
-            return []
-
-        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            nonlocal mounted
-            if args[0] == "mount":
-                mounted = True
-            elif args[0] == "umount":
-                mounted = False
-            return _completed(args)
-
         fake_popen = mock.MagicMock()
         fake_popen.wait.return_value = 0
         fake_popen.poll.return_value = 0
@@ -1566,8 +1433,8 @@ class SpindownAndNotifyTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=system.run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             mock.patch.object(ur, "_spindown_device", return_value=ur.SpindownResult(spun_down=True)) as spindown,
             mock.patch.object(
@@ -1593,8 +1460,8 @@ class SpindownAndNotifyTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=system.run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             mock.patch.object(ur, "_spindown_device") as spindown,
             mock.patch.object(
@@ -1621,8 +1488,8 @@ class SpindownAndNotifyTests(unittest.TestCase):
             mock.patch.object(ur, "_require_root"),
             mock.patch.object(ur, "_require_commands"),
             mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
-            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
-            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur, "query_mounts", side_effect=system.query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=system.run_cmd),
             mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
             mock.patch.object(ur, "_spindown_device") as spindown,
             mock.patch.object(

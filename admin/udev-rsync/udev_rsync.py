@@ -825,115 +825,110 @@ def _active_swap_devices(swaps_path: Path | None = None) -> set[str]:
     return devices
 
 
-def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
-    """Best-effort standby spindown for the whole disk backing `device`."""
-    missing = [cmd for cmd in ("lsblk", "hdparm") if shutil.which(cmd) is None]
-    if missing:
-        detail = f"required command(s) not installed: {', '.join(missing)}"
-        logger.warning("skipping spindown for %s: %s", device, detail)
-        return SpindownResult(spun_down=False, detail=detail)
+@dataclass(frozen=True)
+class _DiskUsage:
+    paths: tuple[str, ...]
+    mounts: tuple[str, ...]
+    dependents: tuple[str, ...]
 
-    try:
-        dev_entries = _lsblk_json(["-d", "-o", "PATH,PKNAME,TYPE", device])
-    except UdevRsyncError as exc:
-        logger.warning("skipping spindown for %s: %s", device, exc)
-        return SpindownResult(spun_down=False, detail=str(exc))
 
-    if len(dev_entries) != 1:
-        detail = f"could not inspect block device {device}"
-        logger.warning("skipping spindown: %s", detail)
-        return SpindownResult(spun_down=False, detail=detail)
+def _resolve_spindown_disk(device: str) -> str:
+    """Resolve the whole-disk path backing `device`."""
+    entries = _lsblk_json(["-d", "-o", "PATH,PKNAME,TYPE", device])
+    if len(entries) != 1:
+        raise UdevRsyncError(f"could not inspect block device {device}")
 
-    entry = dev_entries[0]
+    entry = entries[0]
     dev_type = entry.get("type")
     if dev_type == "disk":
-        disk = str(entry.get("path") or device)
-    elif dev_type == "part":
+        return str(entry.get("path") or device)
+    if dev_type == "part":
         pkname = entry.get("pkname")
         if not isinstance(pkname, str) or not pkname or "/" in pkname:
-            detail = f"cannot determine parent disk for {device}"
-            logger.warning("skipping spindown: %s", detail)
-            return SpindownResult(spun_down=False, detail=detail)
-        disk = f"/dev/{pkname}"
-    else:
-        detail = f"unsupported block device type {dev_type or 'unknown'!r} for {device}"
-        logger.warning("skipping spindown: %s", detail)
-        return SpindownResult(spun_down=False, detail=detail)
+            raise UdevRsyncError(f"cannot determine parent disk for {device}")
+        return f"/dev/{pkname}"
+    raise UdevRsyncError(f"unsupported block device type {dev_type or 'unknown'!r} for {device}")
 
-    try:
-        disk_entries = _lsblk_json(["-l", "-o", "PATH,TYPE,MOUNTPOINTS", disk])
-    except UdevRsyncError as exc:
-        logger.warning("skipping spindown for %s: %s", disk, exc)
-        return SpindownResult(spun_down=False, detail=str(exc))
 
-    if not disk_entries or disk_entries[0].get("type") != "disk" or not _same_device(disk_entries[0].get("path"), disk):
-        detail = f"resolved parent {disk} is not a whole disk"
-        logger.warning("skipping spindown: %s", detail)
-        return SpindownResult(spun_down=False, detail=detail)
+def _inspect_spindown_disk(disk: str) -> _DiskUsage:
+    entries = _lsblk_json(["-l", "-o", "PATH,TYPE,MOUNTPOINTS", disk])
+    if not entries or entries[0].get("type") != "disk" or not _same_device(entries[0].get("path"), disk):
+        raise UdevRsyncError(f"resolved parent {disk} is not a whole disk")
 
-    disk_paths: list[str] = []
-    active_mounts: list[str] = []
+    paths: list[str] = []
+    mounts: list[str] = []
     dependents: list[str] = []
-    for index, item in enumerate(disk_entries):
+    for index, item in enumerate(entries):
         item_path = item.get("path")
         if not isinstance(item_path, str) or not item_path:
-            detail = f"incomplete lsblk output for {disk}"
-            logger.warning("skipping spindown: %s", detail)
-            return SpindownResult(spun_down=False, detail=detail)
-        disk_paths.append(item_path)
+            raise UdevRsyncError(f"incomplete lsblk output for {disk}")
+        paths.append(item_path)
 
         mountpoint = item.get("mountpoint")
-        if mountpoint:
-            active_mounts.append(str(mountpoint))
+        candidates = [mountpoint] if mountpoint else []
         mountpoints = item.get("mountpoints")
         if isinstance(mountpoints, list):
-            for mp in mountpoints:
-                if mp and str(mp) not in active_mounts:
-                    active_mounts.append(str(mp))
+            candidates.extend(mountpoints)
+        for candidate in candidates:
+            if candidate and str(candidate) not in mounts:
+                mounts.append(str(candidate))
 
         item_type = item.get("type")
         if index > 0 and item_type != "part":
             dependents.append(f"{item_path} ({item_type or 'unknown'})")
-        if item.get("children"):
-            dependents.append(f"{item_path} (children)")
 
-    if active_mounts:
-        detail = f"active mount(s) remain on {disk}: {', '.join(active_mounts)}"
+    return _DiskUsage(paths=tuple(paths), mounts=tuple(mounts), dependents=tuple(dependents))
+
+
+def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
+    """Best-effort standby spindown for the whole disk backing `device`."""
+
+    def skipped(detail: str) -> SpindownResult:
+        logger.warning("skipping spindown for %s: %s", device, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    def refused(disk: str, detail: str) -> SpindownResult:
         logger.warning("refusing to spin down %s: %s", disk, detail)
         return SpindownResult(spun_down=False, detail=detail)
 
-    if dependents:
-        detail = f"active dependent block device(s) remain on {disk}: {', '.join(dependents)}"
-        logger.warning("refusing to spin down %s: %s", disk, detail)
-        return SpindownResult(spun_down=False, detail=detail)
+    missing = [cmd for cmd in ("lsblk", "hdparm") if shutil.which(cmd) is None]
+    if missing:
+        return skipped(f"required command(s) not installed: {', '.join(missing)}")
+
+    try:
+        disk = _resolve_spindown_disk(device)
+        usage = _inspect_spindown_disk(disk)
+    except UdevRsyncError as exc:
+        return skipped(str(exc))
+
+    if usage.mounts:
+        return refused(disk, f"active mount(s) remain on {disk}: {', '.join(usage.mounts)}")
+    if usage.dependents:
+        return refused(disk, f"active dependent block device(s) remain on {disk}: {', '.join(usage.dependents)}")
 
     try:
         active_swaps = _active_swap_devices()
     except UdevRsyncError as exc:
-        logger.warning("skipping spindown for %s: %s", disk, exc)
-        return SpindownResult(spun_down=False, detail=str(exc))
+        return skipped(str(exc))
 
     matched_swaps = sorted(
-        swap_dev for swap_dev in active_swaps if any(_same_device(swap_dev, dev_path) for dev_path in disk_paths)
+        swap_dev for swap_dev in active_swaps if any(_same_device(swap_dev, path) for path in usage.paths)
     )
     if matched_swaps:
-        detail = f"active swap device(s) remain on {disk}: {', '.join(matched_swaps)}"
-        logger.warning("refusing to spin down %s: %s", disk, detail)
-        return SpindownResult(spun_down=False, detail=detail)
+        return refused(disk, f"active swap device(s) remain on {disk}: {', '.join(matched_swaps)}")
 
     try:
         res = _run_cmd(["hdparm", "-y", disk], check=False)
     except UdevRsyncError as exc:
-        logger.warning("hdparm -y %s failed: %s", disk, exc)
-        return SpindownResult(spun_down=False, detail=str(exc))
-
-    if res.returncode != 0:
+        detail = str(exc)
+    else:
+        if res.returncode == 0:
+            logger.info("spun down %s (standby)", disk)
+            return SpindownResult(spun_down=True)
         detail = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
-        logger.warning("hdparm -y %s failed: %s", disk, detail)
-        return SpindownResult(spun_down=False, detail=detail)
 
-    logger.info("spun down %s (standby)", disk)
-    return SpindownResult(spun_down=True)
+    logger.warning("hdparm -y %s failed: %s", disk, detail)
+    return SpindownResult(spun_down=False, detail=detail)
 
 
 def _expand_notify_placeholders(arg: str, context: Mapping[str, str]) -> str:
