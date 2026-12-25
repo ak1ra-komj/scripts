@@ -15,6 +15,7 @@ uuid = "REPLACE_WITH_TARGET_DISK_UUID"
 # fstype = "xfs"
 # mount = "/mnt/udev-rsync/data"
 # mount_options = ["noatime", "nosuid", "nodev", "noexec"]
+# spindown = false  # best-effort `hdparm -y` on parent disk after clean unmount
 
 [rsync]
 # Optional (defaults shown):
@@ -27,3 +28,22 @@ uuid = "REPLACE_WITH_TARGET_DISK_UUID"
 #   "--one-file-system",
 #   "--stats",
 # ]
+
+# Optional: external command executed after a run finishes (best-effort; never changes exit code).
+# Placeholders {profile}, {status}, {exit_code}, {duration}, {hostname}, {source}, {target_uuid},
+# {message} are expanded per argument without invoking a shell; matching UDEV_RSYNC_* env vars
+# are also exported. Profiles with [notify] are installed with mode 0600 (root:root).
+# [notify]
+# command = [
+#   "apprise",
+#   "--config", "/etc/udev-rsync/apprise.yml",
+#   "-t", "udev-rsync {profile}: {status}",
+#   "-b", "{message}",
+# ]
+# on = ["success", "failure"]
+# timeout = 30
+#
+# [notify.env]
+# HTTP_PROXY = "http://127.0.0.1:7890"
+# HTTPS_PROXY = "http://127.0.0.1:7890"
+# NO_PROXY = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"

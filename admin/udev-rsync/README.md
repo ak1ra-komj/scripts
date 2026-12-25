@@ -58,7 +58,35 @@ uuid = "<目标盘文件系统 UUID>"
 | `target.fstype` | `"xfs"` | 目标盘文件系统类型 |
 | `target.mount` | `"/mnt/udev-rsync/<profile>"` | 临时挂载点，由 `install` 创建（`0700 root:root`） |
 | `target.mount_options` | `["noatime", "nosuid", "nodev", "noexec"]` | 传给 `mount -o` 的挂载选项列表 |
+| `target.spindown` | `false` | 同步并卸载成功后，尝试对整盘执行 `hdparm -y` 进入待机停转（best-effort） |
 | `rsync.args` | `["--archive", "--numeric-ids", "--acls", "--xattrs", "--delete", "--one-file-system", "--stats"]` | 传给 `rsync` 的参数列表（原生支持含空格参数） |
+| `notify.command` | 未启用 | 任务结束后执行的外部通知命令列表（不经过 shell，支持占位符与 `UDEV_RSYNC_*` 环境变量） |
+| `notify.on` | `["success", "failure"]` | 触发通知的事件列表（可选 `"success"` / `"failure"`） |
+| `notify.timeout` | `30` | 通知命令超时秒数（`1`–`90`） |
+| `notify.env` | `{}` | 传给通知子进程的额外环境变量（如 `HTTP_PROXY`、`HTTPS_PROXY`） |
+
+`[notify]` 示例（配合外部 `apprise` CLI，无需给系统 Python 安装第三方依赖）：
+
+```toml
+[notify]
+command = [
+  "apprise",
+  "--config", "/etc/udev-rsync/apprise.yml",
+  "-t", "udev-rsync {profile}: {status}",
+  "-b", "{message}",
+]
+
+# 可选：为通知子进程注入代理等环境变量
+# [notify.env]
+# HTTP_PROXY = "http://127.0.0.1:7890"
+# HTTPS_PROXY = "http://127.0.0.1:7890"
+# NO_PROXY = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+```
+
+支持的占位符包括 `{profile}`、`{status}`、`{exit_code}`、`{duration}`、`{hostname}`、`{source}`、
+`{target_uuid}`、`{message}`（仅替换已知占位符，不会破坏 JSON/URL 中的花括号），同时会导出同名
+`UDEV_RSYNC_*` 环境变量。配置了 `[notify]` 的 profile 在 `install` 时会自动按 `0600 root:root`
+安装，且日志中绝不会打印完整命令行参数；仍建议优先把凭据放在 `0600` 的外部配置文件（如 `apprise.yml`）中。
 
 profile 名来自文件名：`data.toml` 对应 `udev-rsync@data.service`，只允许 `[a-z0-9_-]`，
 长度 1-32，首字符为 `[a-z0-9]`。UUID 大小写不敏感，加载时会自动规范化为小写。
@@ -95,6 +123,8 @@ sudo ./udev_rsync.py remove data
 - `install` / `remove` 通过 `systemctl show -p ActiveState`（覆盖 `Type=oneshot` 的 `activating`/`deactivating` 状态）与 `flock` 双重拦截运行中的任务。
 - 收到 `SIGINT`/`SIGTERM`/`SIGHUP` 或发生异常时，先终止 `rsync` 子进程，再在屏蔽信号状态下执行 `sync -f` 和 `umount`（最多重试 3 次，不使用 `umount -l`）；正常同步完成后若卸载失败则返回失败。
 - `rsync` 退出码 `24`（同步过程中有源文件消失）按 warning 处理，其余非零退出码视为失败。
+- 开启 `target.spindown = true` 时，仅在同步成功且卸载完成后执行：先通过 `lsblk` 解析父整盘并确认该盘所有分区均未挂载，再以 best-effort 方式执行 `hdparm -y`；停转失败只记录 warning，不覆盖同步结果。
+- `[notify]` 钩子在 `sync` + `umount`（以及可选 `spindown`）之后以 best-effort 方式执行，超时或失败只记 warning，不影响服务退出码；因锁冲突跳过的重复触发不会发送通知。
 - 目标文件系统根目录就是镜像目标，默认含 `--delete`，目标盘应专用于该 profile，不要混放其他数据。
 
 ## 注意事项
@@ -121,7 +151,8 @@ sudo ./udev_rsync.py remove data
     ext4：`sudo tune2fs -U random /dev/sdX`）。
 - 如果源目录里有正在写入的 restic-rest-server 仓库，本工具不会自动停写或检查 restic 锁；请在冷备窗口内避免客户端写入或 prune。
 - 默认 `--one-file-system` 不会跨源盘内部的子挂载点备份。
-- 通知功能暂未内置，建议通过独立的 systemd oneshot 通知 unit 衔接，不与备份服务耦合。
+- 如果启用 `target.spindown = true`，需确保已安装 `hdparm`；注意 `hdparm -y` 仅让直连 SATA/HBA 机械盘进入待机，部分 USB 桥接盒不支持 SAT 透传，且 `smartd` 等后台轮询可能会再次唤醒磁盘。
+- 如果在外部通过 systemd `OnSuccess=` / `OnFailure=` 衔接通知，也可以不配置 `[notify]`，按需任选其一。
 - 安装到系统后的文件：
 
 | Path | 说明 |

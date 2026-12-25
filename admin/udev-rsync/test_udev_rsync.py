@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -217,6 +218,78 @@ class ProfileLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(ur.ConfigError, "invalid target.mount_options"):
             ur.load_profile(cfg, paths=self.paths)
 
+    def test_spindown_and_notify_parsing_and_validation(self) -> None:
+        cfg = _write_toml(
+            self.root,
+            "notify.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            spindown = true
+
+            [notify]
+            command = ["apprise", "-t", "{{profile}}: {{status}}", "-b", "{{message}}", "tgram://tok/chat"]
+            on = ["failure", "success", "failure"]
+            timeout = 45
+            env = {{ HTTP_PROXY = "http://127.0.0.1:7890", HTTPS_PROXY = "http://127.0.0.1:7890" }}
+            """,
+        )
+        profile = ur.load_profile(cfg, paths=self.paths)
+        self.assertTrue(profile.target.spindown)
+        self.assertIsNotNone(profile.notify)
+        assert profile.notify is not None
+        self.assertEqual(profile.notify.on, ("failure", "success"))
+        self.assertEqual(profile.notify.timeout, 45)
+        self.assertEqual(profile.notify.command[0], "apprise")
+        self.assertEqual(
+            profile.notify.env,
+            (("HTTP_PROXY", "http://127.0.0.1:7890"), ("HTTPS_PROXY", "http://127.0.0.1:7890")),
+        )
+
+        base_cfg = f'[source]\npath = "/mnt/data"\nuuid = "{SRC_UUID}"\n[target]\nuuid = "{TGT_UUID}"\n'
+        bad_cases = [
+            ("spindown_str.toml", f'{base_cfg}spindown = "yes"\n', "target.spindown must be a boolean"),
+            (
+                "notify_bad_on.toml",
+                f'{base_cfg}[notify]\ncommand = ["apprise"]\non = ["always"]\n',
+                "invalid notify.on",
+            ),
+            (
+                "notify_bool_timeout.toml",
+                f'{base_cfg}[notify]\ncommand = ["apprise"]\ntimeout = true\n',
+                "notify.timeout must be an integer",
+            ),
+            (
+                "notify_high_timeout.toml",
+                f'{base_cfg}[notify]\ncommand = ["apprise"]\ntimeout = 91\n',
+                "notify.timeout must be an integer",
+            ),
+            (
+                "notify_empty_cmd.toml",
+                f"{base_cfg}[notify]\ncommand = []\n",
+                "notify.command must be a non-empty list",
+            ),
+            (
+                "notify_bad_env_key.toml",
+                f'{base_cfg}[notify]\ncommand = ["apprise"]\nenv = {{ "BAD-KEY" = "1" }}\n',
+                "invalid notify.env variable name",
+            ),
+            (
+                "notify_bad_env_val.toml",
+                f'{base_cfg}[notify]\ncommand = ["apprise"]\nenv = {{ PORT = 7890 }}\n',
+                "notify.env.PORT must be a string",
+            ),
+        ]
+        for filename, content, pattern in bad_cases:
+            with self.subTest(filename=filename):
+                bad_cfg = _write_toml(self.root, filename, content)
+                with self.assertRaisesRegex(ur.ConfigError, pattern):
+                    ur.load_profile(bad_cfg, paths=self.paths)
+
 
 class TemplateAndSystemQueryTests(unittest.TestCase):
     def test_templates_preserve_systemd_and_udev_syntax(self) -> None:
@@ -355,6 +428,7 @@ class InstallAndRemoveTests(unittest.TestCase):
             ur.install_profile(cfg2, paths=self.paths, source_script=self.fake_script)
 
             self.assertTrue(self.paths.profile_path("data").is_file())
+            self.assertEqual(stat.S_IMODE(self.paths.profile_path("data").stat().st_mode), 0o644)
             self.assertTrue(self.paths.runtime_path.is_file())
             self.assertTrue(self.paths.unit_template_path.is_file())
             self.assertTrue(self.paths.udev_rule_path("data").is_file())
@@ -418,6 +492,34 @@ class InstallAndRemoveTests(unittest.TestCase):
             self.assertRaisesRegex(ur.UdevRsyncError, "currently running"),
         ):
             ur.install_profile(cfg1, paths=self.paths, source_script=self.fake_script)
+
+    def test_install_sets_0600_for_profiles_with_notify(self) -> None:
+        cfg = _write_toml(
+            self.root,
+            "secret.toml",
+            f"""
+            [source]
+            path = "/mnt/data"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+
+            [notify]
+            command = ["apprise", "-b", "{{message}}", "tgram://secret-token/12345"]
+            """,
+        )
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur.os, "chown"),
+            mock.patch.object(ur, "query_mounts", return_value=[]),
+            mock.patch.object(ur, "_run_cmd", side_effect=self._mock_system_cmd),
+        ):
+            ur.install_profile(cfg, paths=self.paths, source_script=self.fake_script)
+
+        mode = stat.S_IMODE(self.paths.profile_path("secret").stat().st_mode)
+        self.assertEqual(mode, 0o600)
 
 
 class RuntimeExecutionTests(unittest.TestCase):
@@ -625,6 +727,306 @@ class RuntimeExecutionTests(unittest.TestCase):
             ok = ur._unmount_target(target, logging.getLogger("test"))
         self.assertFalse(ok)
         run_cmd.assert_not_called()
+
+
+class SpindownAndNotifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.paths = _make_paths(self.root)
+        self.source_dir = self.root / "src"
+        self.source_dir.mkdir()
+        (self.source_dir / "file.txt").write_text("hello", encoding="utf-8")
+        self.target_mount = self.paths.default_mount("data")
+        self.target_mount.mkdir(parents=True)
+        self.paths.profile_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_spindown_resolves_parent_disk_and_checks_mounts(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:3] == ["lsblk", "-J", "-d"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
+                )
+            if args[:3] == ["lsblk", "-J", "-l"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps(
+                        {
+                            "blockdevices": [
+                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+                            ]
+                        }
+                    ),
+                )
+            return _completed(args)
+
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+        ):
+            result = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
+
+        self.assertTrue(result.spun_down)
+        self.assertIn(["hdparm", "-y", "/dev/sdb"], calls)
+
+    def test_spindown_refuses_when_other_partition_mounted_or_unsupported_type(self) -> None:
+        def mounted_sibling(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["lsblk", "-J", "-d"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps({"blockdevices": [{"path": "/dev/sdb1", "pkname": "sdb", "type": "part"}]}),
+                )
+            if args[:3] == ["lsblk", "-J", "-l"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps(
+                        {
+                            "blockdevices": [
+                                {"path": "/dev/sdb", "type": "disk", "mountpoint": None},
+                                {"path": "/dev/sdb1", "type": "part", "mountpoint": None},
+                                {"path": "/dev/sdb2", "type": "part", "mountpoint": "/mnt/other"},
+                            ]
+                        }
+                    ),
+                )
+            raise AssertionError(f"unexpected command: {args}")
+
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=mounted_sibling),
+        ):
+            res = ur._spindown_device("/dev/sdb1", logging.getLogger("test"))
+        self.assertFalse(res.spun_down)
+        self.assertIn("/mnt/other", res.detail or "")
+
+        def crypt_device(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["lsblk", "-J", "-d"]:
+                return _completed(
+                    args,
+                    stdout=json.dumps(
+                        {"blockdevices": [{"path": "/dev/mapper/crypt", "pkname": "sdb1", "type": "crypt"}]}
+                    ),
+                )
+            raise AssertionError(f"unexpected command: {args}")
+
+        with (
+            mock.patch.object(ur.shutil, "which", return_value="/usr/sbin/tool"),
+            mock.patch.object(ur, "_run_cmd", side_effect=crypt_device),
+        ):
+            res = ur._spindown_device("/dev/mapper/crypt", logging.getLogger("test"))
+        self.assertFalse(res.spun_down)
+        self.assertIn("unsupported", res.detail or "")
+
+    def test_notify_expands_placeholders_safely_sets_env_and_redacts_logs(self) -> None:
+        profile = ur.Profile(
+            name="vault",
+            source=ur.SourceSpec(path=Path("/mnt/vault"), uuid=SRC_UUID),
+            target=ur.TargetSpec(
+                uuid=TGT_UUID,
+                fstype="xfs",
+                mount=self.target_mount,
+                mount_options=ur.DEFAULT_MOUNT_OPTIONS,
+            ),
+            rsync_args=ur.DEFAULT_RSYNC_ARGS,
+            notify=ur.NotifySpec(
+                command=(
+                    "apprise",
+                    "-t",
+                    "{profile}@{hostname}: {status} ({duration})",
+                    "-b",
+                    '{"msg": "{message}"}',
+                    "tgram://SUPER_SECRET_TOKEN/12345",
+                ),
+                on=("success",),
+                timeout=15,
+                env=(("HTTPS_PROXY", "http://127.0.0.1:7890"), ("UDEV_RSYNC_PROFILE", "ignored")),
+            ),
+        )
+        # Include literal "{profile}" inside message to verify single-pass expansion (no double expansion).
+        outcome = ur.RunOutcome(
+            status="success",
+            exit_code=0,
+            duration_seconds=65.2,
+            message="ok {profile}",
+        )
+        captured: dict[str, object] = {}
+
+        def fake_subprocess_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            captured["argv"] = argv
+            captured["env"] = kwargs["env"]
+            captured["timeout"] = kwargs["timeout"]
+            return _completed(argv, returncode=1, stderr="secret-stderr")
+
+        logger = logging.getLogger("test.notify.redact")
+        with (
+            mock.patch.object(ur.socket, "gethostname", return_value="nas01"),
+            mock.patch.object(ur.subprocess, "run", side_effect=fake_subprocess_run),
+            self.assertLogs(logger, level="WARNING") as logs,
+        ):
+            ur._send_notify(profile, outcome, logger)
+
+        self.assertEqual(
+            captured["argv"],
+            [
+                "apprise",
+                "-t",
+                "vault@nas01: success (1m 05s)",
+                "-b",
+                '{"msg": "ok {profile}"}',
+                "tgram://SUPER_SECRET_TOKEN/12345",
+            ],
+        )
+        self.assertEqual(captured["timeout"], 15)
+        env = captured["env"]
+        assert isinstance(env, dict)
+        self.assertEqual(env["UDEV_RSYNC_PROFILE"], "vault")
+        self.assertEqual(env["UDEV_RSYNC_STATUS"], "success")
+        self.assertEqual(env["UDEV_RSYNC_EXIT_CODE"], "0")
+        self.assertEqual(env["UDEV_RSYNC_DURATION"], "1m 05s")
+        self.assertEqual(env["UDEV_RSYNC_HOSTNAME"], "nas01")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        self.assertNotIn("SUPER_SECRET_TOKEN", "\n".join(logs.output))
+
+        # Event filter: failure should be skipped when on=("success",).
+        with mock.patch.object(ur.subprocess, "run") as run_mock:
+            ur._send_notify(
+                profile,
+                ur.RunOutcome(status="failure", exit_code=23, duration_seconds=5, message="boom"),
+                logger,
+            )
+        run_mock.assert_not_called()
+
+    def test_run_profile_spindown_and_notify_on_success_and_failure(self) -> None:
+        _write_toml(
+            self.paths.profile_dir,
+            "data.toml",
+            f"""
+            [source]
+            path = "{self.source_dir}"
+            uuid = "{SRC_UUID}"
+
+            [target]
+            uuid = "{TGT_UUID}"
+            mount = "{self.target_mount}"
+            spindown = true
+
+            [notify]
+            command = ["apprise", "-t", "{{status}}", "-b", "{{message}}"]
+            """,
+        )
+
+        # Case 1: success triggers spindown and success notification.
+        mounted = False
+        notified: list[list[str]] = []
+
+        def fake_query_mounts(*, mountpoint: Path | None = None, source: str | None = None) -> list[ur.MountInfo]:
+            if mountpoint == self.source_dir:
+                return [ur.MountInfo(target=self.source_dir, source="/dev/sda1", uuid=SRC_UUID, fstype="xfs")]
+            if mountpoint == self.target_mount:
+                return (
+                    [ur.MountInfo(target=self.target_mount, source="/dev/sdb1", uuid=TGT_UUID, fstype="xfs")]
+                    if mounted
+                    else []
+                )
+            return []
+
+        def fake_run_cmd(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal mounted
+            if args[0] == "mount":
+                mounted = True
+            elif args[0] == "umount":
+                mounted = False
+            return _completed(args)
+
+        fake_popen = mock.MagicMock()
+        fake_popen.wait.return_value = 0
+        fake_popen.poll.return_value = 0
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
+            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
+            mock.patch.object(ur, "_spindown_device", return_value=ur.SpindownResult(spun_down=True)) as spindown,
+            mock.patch.object(
+                ur.subprocess,
+                "run",
+                side_effect=lambda argv, **_kw: (notified.append(argv), _completed(argv))[1],
+            ),
+        ):
+            rc = ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
+
+        self.assertEqual(rc, 0)
+        spindown.assert_called_once()
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(notified[0][2], "success")
+        self.assertIn("disk spun down", notified[0][4])
+
+        # Case 2: rsync failure skips spindown, sends failure notification, and preserves exit code.
+        notified.clear()
+        fake_popen.wait.return_value = 23
+        fake_popen.poll.return_value = 23
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
+            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
+            mock.patch.object(ur, "_spindown_device") as spindown,
+            mock.patch.object(
+                ur.subprocess,
+                "run",
+                side_effect=lambda argv, **_kw: (notified.append(argv), _completed(argv))[1],
+            ),
+            self.assertRaises(ur.UdevRsyncError) as ctx,
+        ):
+            ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
+
+        self.assertEqual(ctx.exception.exit_code, 23)
+        spindown.assert_not_called()
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(notified[0][2], "failure")
+        self.assertIn("exit 23", notified[0][4])
+
+        # Case 3: signal abort sends failure notification and re-raises SystemExit(143).
+        notified.clear()
+        fake_popen.wait.side_effect = [SystemExit(143), 0]
+        fake_popen.poll.return_value = None
+
+        with (
+            mock.patch.object(ur, "_require_root"),
+            mock.patch.object(ur, "_require_commands"),
+            mock.patch.object(ur, "_resolve_target_device", return_value="/dev/sdb1"),
+            mock.patch.object(ur, "query_mounts", side_effect=fake_query_mounts),
+            mock.patch.object(ur, "_run_cmd", side_effect=fake_run_cmd),
+            mock.patch.object(ur.subprocess, "Popen", return_value=fake_popen),
+            mock.patch.object(ur, "_spindown_device") as spindown,
+            mock.patch.object(
+                ur.subprocess,
+                "run",
+                side_effect=lambda argv, **_kw: (notified.append(argv), _completed(argv))[1],
+            ),
+            self.assertRaises(SystemExit) as sig_ctx,
+        ):
+            ur.run_profile("data", paths=self.paths, logger=logging.getLogger("test"))
+
+        self.assertEqual(sig_ctx.exception.code, 143)
+        spindown.assert_not_called()
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(notified[0][2], "failure")
+        self.assertIn("signal 15", notified[0][4])
 
 
 if __name__ == "__main__":

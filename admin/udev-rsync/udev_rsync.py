@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,10 @@ DEFAULT_RSYNC_ARGS = (
     "--one-file-system",
     "--stats",
 )
+DEFAULT_NOTIFY_ON = ("success", "failure")
+DEFAULT_NOTIFY_TIMEOUT = 30
+MAX_NOTIFY_TIMEOUT = 90
+VALID_NOTIFY_EVENTS = frozenset({"success", "failure"})
 
 RUNTIME_COMMANDS = ("rsync", "mount", "umount", "findmnt", "sync", "blkid")
 INSTALL_COMMANDS = ("systemctl", "udevadm", "systemd-escape", "findmnt")
@@ -57,6 +62,8 @@ PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 FSTYPE_RE = re.compile(r"^[a-z0-9_]+$")
 MOUNT_OPTION_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:=-]*$")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+NOTIFY_PLACEHOLDER_RE = re.compile(r"\{(profile|status|exit_code|duration|hostname|source|target_uuid|message)\}")
 
 # Do not add mount-namespacing directives (e.g. PrivateTmp=yes, ProtectSystem=, ProtectHome=)
 # to this unit: they create a private mount namespace and hide the target disk mount from the host.
@@ -164,10 +171,19 @@ class TargetSpec:
     fstype: str
     mount: Path
     mount_options: tuple[str, ...]
+    spindown: bool = False
 
     @property
     def mount_options_str(self) -> str:
         return ",".join(self.mount_options)
+
+
+@dataclass(frozen=True)
+class NotifySpec:
+    command: tuple[str, ...]
+    on: tuple[str, ...] = DEFAULT_NOTIFY_ON
+    timeout: int = DEFAULT_NOTIFY_TIMEOUT
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -176,6 +192,7 @@ class Profile:
     source: SourceSpec
     target: TargetSpec
     rsync_args: tuple[str, ...]
+    notify: NotifySpec | None = None
 
     @property
     def has_delete(self) -> bool:
@@ -188,6 +205,20 @@ class MountInfo:
     source: str | None
     uuid: str | None
     fstype: str | None
+
+
+@dataclass(frozen=True)
+class SpindownResult:
+    spun_down: bool
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    status: str
+    exit_code: int
+    duration_seconds: float
+    message: str
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +277,51 @@ def _parse_str_list(label: str, raw: object) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _parse_notify(data: Mapping[str, Any], config_path: Path) -> NotifySpec | None:
+    notify_tbl = data.get("notify")
+    if notify_tbl is None:
+        return None
+    if not isinstance(notify_tbl, Mapping):
+        raise ConfigError(f"{config_path}: [notify] must be a table")
+
+    _reject_unknown_keys(notify_tbl, frozenset({"command", "on", "timeout", "env"}), f"{config_path} [notify]")
+    command = _parse_str_list(f"{config_path}: notify.command", notify_tbl.get("command"))
+
+    if "on" in notify_tbl:
+        raw_on = _parse_str_list(f"{config_path}: notify.on", notify_tbl["on"])
+        invalid = [event for event in raw_on if event not in VALID_NOTIFY_EVENTS]
+        if invalid:
+            raise ConfigError(
+                f"{config_path}: invalid notify.on value(s): {', '.join(invalid)} (use 'success' and/or 'failure')"
+            )
+        on = tuple(dict.fromkeys(raw_on))
+    else:
+        on = DEFAULT_NOTIFY_ON
+
+    if "timeout" in notify_tbl:
+        timeout = notify_tbl["timeout"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not (1 <= timeout <= MAX_NOTIFY_TIMEOUT):
+            raise ConfigError(
+                f"{config_path}: notify.timeout must be an integer between 1 and {MAX_NOTIFY_TIMEOUT}: {timeout!r}"
+            )
+    else:
+        timeout = DEFAULT_NOTIFY_TIMEOUT
+
+    env_items: list[tuple[str, str]] = []
+    if "env" in notify_tbl:
+        raw_env = notify_tbl["env"]
+        if not isinstance(raw_env, Mapping):
+            raise ConfigError(f"{config_path}: notify.env must be a table of string values")
+        for key, value in raw_env.items():
+            if not isinstance(key, str) or not ENV_NAME_RE.fullmatch(key):
+                raise ConfigError(f"{config_path}: invalid notify.env variable name: {key!r}")
+            if not isinstance(value, str):
+                raise ConfigError(f"{config_path}: notify.env.{key} must be a string")
+            env_items.append((key, value))
+
+    return NotifySpec(command=command, on=on, timeout=timeout, env=tuple(env_items))
+
+
 def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Profile:
     """Load and validate a <profile>.toml file."""
     name = profile_name_from_path(config_path)
@@ -259,7 +335,7 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{config_path}: invalid TOML: {exc}") from exc
 
-    _reject_unknown_keys(data, frozenset({"source", "target", "rsync"}), str(config_path))
+    _reject_unknown_keys(data, frozenset({"source", "target", "rsync", "notify"}), str(config_path))
 
     source_tbl = _require_table(data, "source", config_path)
     _reject_unknown_keys(source_tbl, frozenset({"path", "uuid"}), f"{config_path} [source]")
@@ -269,7 +345,7 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
     target_tbl = _require_table(data, "target", config_path)
     _reject_unknown_keys(
         target_tbl,
-        frozenset({"uuid", "fstype", "mount", "mount_options"}),
+        frozenset({"uuid", "fstype", "mount", "mount_options", "spindown"}),
         f"{config_path} [target]",
     )
     target_uuid = _normalize_uuid(f"{config_path}: target.uuid", target_tbl.get("uuid"))
@@ -293,6 +369,10 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
     else:
         mount_options = DEFAULT_MOUNT_OPTIONS
 
+    spindown = target_tbl.get("spindown", False)
+    if not isinstance(spindown, bool):
+        raise ConfigError(f"{config_path}: target.spindown must be a boolean: {spindown!r}")
+
     rsync_tbl = data.get("rsync")
     if rsync_tbl is None:
         rsync_args = DEFAULT_RSYNC_ARGS
@@ -307,6 +387,8 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
         else:
             rsync_args = DEFAULT_RSYNC_ARGS
 
+    notify = _parse_notify(data, config_path)
+
     return Profile(
         name=name,
         source=SourceSpec(path=source_path, uuid=source_uuid),
@@ -315,8 +397,10 @@ def load_profile(config_path: Path, *, paths: SystemPaths = DEFAULT_PATHS) -> Pr
             fstype=fstype,
             mount=target_mount,
             mount_options=mount_options,
+            spindown=spindown,
         ),
         rsync_args=rsync_args,
+        notify=notify,
     )
 
 
@@ -593,7 +677,7 @@ def _preflight_checks(profile: Profile) -> str:
     return device
 
 
-def _run_rsync(profile: Profile, logger: logging.Logger) -> None:
+def _run_rsync(profile: Profile, logger: logging.Logger) -> int:
     command = [
         "rsync",
         *profile.rsync_args,
@@ -623,6 +707,152 @@ def _run_rsync(profile: Profile, logger: logging.Logger) -> None:
     elif rc != 0:
         raise UdevRsyncError(f"rsync failed with exit code {rc}", exit_code=rc)
     logger.info("mirror completed")
+    return rc
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _lsblk_json(args: Sequence[str]) -> list[dict[str, Any]]:
+    res = _run_cmd(["lsblk", "-J", *args], check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        detail = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
+        raise UdevRsyncError(f"lsblk failed: {detail}")
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise UdevRsyncError(f"failed to parse lsblk output: {exc}") from exc
+    devices = payload.get("blockdevices")
+    if not isinstance(devices, list):
+        raise UdevRsyncError("unexpected lsblk JSON structure")
+    return [entry for entry in devices if isinstance(entry, dict)]
+
+
+def _spindown_device(device: str, logger: logging.Logger) -> SpindownResult:
+    """Best-effort standby spindown for the whole disk backing `device`."""
+    missing = [cmd for cmd in ("lsblk", "hdparm") if shutil.which(cmd) is None]
+    if missing:
+        detail = f"required command(s) not installed: {', '.join(missing)}"
+        logger.warning("skipping spindown for %s: %s", device, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    try:
+        dev_entries = _lsblk_json(["-d", "-o", "PATH,PKNAME,TYPE", device])
+    except UdevRsyncError as exc:
+        logger.warning("skipping spindown for %s: %s", device, exc)
+        return SpindownResult(spun_down=False, detail=str(exc))
+
+    if len(dev_entries) != 1:
+        detail = f"could not inspect block device {device}"
+        logger.warning("skipping spindown: %s", detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    entry = dev_entries[0]
+    dev_type = entry.get("type")
+    if dev_type == "disk":
+        disk = str(entry.get("path") or device)
+    elif dev_type == "part":
+        pkname = entry.get("pkname")
+        if not isinstance(pkname, str) or not pkname or "/" in pkname:
+            detail = f"cannot determine parent disk for {device}"
+            logger.warning("skipping spindown: %s", detail)
+            return SpindownResult(spun_down=False, detail=detail)
+        disk = f"/dev/{pkname}"
+    else:
+        detail = f"unsupported block device type {dev_type or 'unknown'!r} for {device}"
+        logger.warning("skipping spindown: %s", detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    try:
+        disk_entries = _lsblk_json(["-l", "-o", "PATH,TYPE,MOUNTPOINT", disk])
+    except UdevRsyncError as exc:
+        logger.warning("skipping spindown for %s: %s", disk, exc)
+        return SpindownResult(spun_down=False, detail=str(exc))
+
+    if not disk_entries or disk_entries[0].get("type") != "disk":
+        detail = f"resolved parent {disk} is not a whole disk"
+        logger.warning("skipping spindown: %s", detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    active_mounts = [str(item["mountpoint"]) for item in disk_entries if item.get("mountpoint")]
+    if active_mounts:
+        detail = f"active mount(s) remain on {disk}: {', '.join(active_mounts)}"
+        logger.warning("refusing to spin down %s: %s", disk, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    try:
+        res = _run_cmd(["hdparm", "-y", disk], check=False)
+    except UdevRsyncError as exc:
+        logger.warning("hdparm -y %s failed: %s", disk, exc)
+        return SpindownResult(spun_down=False, detail=str(exc))
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
+        logger.warning("hdparm -y %s failed: %s", disk, detail)
+        return SpindownResult(spun_down=False, detail=detail)
+
+    logger.info("spun down %s (standby)", disk)
+    return SpindownResult(spun_down=True)
+
+
+def _expand_notify_placeholders(arg: str, context: Mapping[str, str]) -> str:
+    return NOTIFY_PLACEHOLDER_RE.sub(lambda match: context[match.group(1)], arg)
+
+
+def _send_notify(profile: Profile, outcome: RunOutcome, logger: logging.Logger) -> None:
+    """Invoke the optional [notify] command hook; never raises or alters run exit code."""
+    notify = profile.notify
+    if notify is None or outcome.status not in notify.on:
+        return
+
+    context = {
+        "profile": profile.name,
+        "status": outcome.status,
+        "exit_code": str(outcome.exit_code),
+        "duration": _format_duration(outcome.duration_seconds),
+        "hostname": socket.gethostname(),
+        "source": str(profile.source.path),
+        "target_uuid": profile.target.uuid,
+        "message": outcome.message,
+    }
+    argv = [_expand_notify_placeholders(arg, context) for arg in notify.command]
+    env = os.environ.copy()
+    env.update(notify.env)
+    for key, value in context.items():
+        env[f"UDEV_RSYNC_{key.upper()}"] = value
+
+    # Never log full argv because notify.command may contain URLs or tokens.
+    executable = argv[0]
+    with _handle_signals(signal.SIG_IGN):
+        try:
+            result = subprocess.run(
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=notify.timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("notification command %s timed out after %ds", executable, notify.timeout)
+            return
+        except OSError as exc:
+            logger.warning("failed to execute notification command %s: %s", executable, exc)
+            return
+
+    if result.returncode != 0:
+        logger.warning("notification command %s exited with code %d", executable, result.returncode)
+    else:
+        logger.info("notification sent via %s", executable)
 
 
 def run_profile(
@@ -644,9 +874,65 @@ def run_profile(
             log.info("another run is active; skipping duplicate trigger")
             return 0
 
-        device = _preflight_checks(profile)
-        with _handle_signals(_raise_on_signal), _mounted_target(profile.target, device, log):
-            _run_rsync(profile, log)
+        started_at = time.monotonic()
+        warnings: list[str] = []
+        spun_down = False
+        try:
+            device = _preflight_checks(profile)
+            with _handle_signals(_raise_on_signal), _mounted_target(profile.target, device, log):
+                rsync_rc = _run_rsync(profile, log)
+                if rsync_rc == 24:
+                    warnings.append("some source files vanished during transfer (rsync exit 24)")
+
+            if profile.target.spindown:
+                spindown_res = _spindown_device(device, log)
+                if spindown_res.spun_down:
+                    spun_down = True
+                elif spindown_res.detail:
+                    warnings.append(f"spindown skipped/failed: {spindown_res.detail}")
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+            duration = time.monotonic() - started_at
+            detail = f"aborted by signal {code - 128} (exit {code})" if code > 128 else f"aborted (exit {code})"
+            outcome = RunOutcome(
+                status="failure",
+                exit_code=code,
+                duration_seconds=duration,
+                message=f"{profile.name}: mirror {detail} after {_format_duration(duration)}",
+            )
+            _send_notify(profile, outcome, log)
+            raise
+        except (UdevRsyncError, OSError) as exc:
+            code = exc.exit_code if isinstance(exc, UdevRsyncError) else 1
+            duration = time.monotonic() - started_at
+            outcome = RunOutcome(
+                status="failure",
+                exit_code=code,
+                duration_seconds=duration,
+                message=f"{profile.name}: mirror failed after {_format_duration(duration)} (exit {code}): {exc}",
+            )
+            _send_notify(profile, outcome, log)
+            raise
+
+        duration = time.monotonic() - started_at
+        summary = (
+            f"{profile.name}: mirror completed in {_format_duration(duration)} "
+            f"({profile.source.path} -> {profile.target.uuid})"
+        )
+        parts = [summary, "target unmounted"]
+        if spun_down:
+            parts.append("disk spun down")
+        message = "; ".join(parts)
+        if warnings:
+            message = f"{message}; warnings: {'; '.join(warnings)}"
+
+        outcome = RunOutcome(
+            status="success",
+            exit_code=0,
+            duration_seconds=duration,
+            message=message,
+        )
+        _send_notify(profile, outcome, log)
     return 0
 
 
@@ -736,13 +1022,24 @@ def check_profile(
     log.info("profile %r is valid", profile.name)
     log.info("source: %s (%s)", profile.source.path, profile.source.uuid)
     log.info(
-        "target: %s (%s, options=%s) -> %s",
+        "target: %s (%s, options=%s, spindown=%s) -> %s",
         profile.target.uuid,
         profile.target.fstype,
         profile.target.mount_options_str,
+        "yes" if profile.target.spindown else "no",
         profile.target.mount,
     )
     log.info("rsync: %s", " ".join(profile.rsync_args))
+    if profile.notify is not None:
+        env_note = f", env={len(profile.notify.env)} var(s)" if profile.notify.env else ""
+        log.info(
+            "notify: on=%s, timeout=%ds, executable=%s (%d arg(s)%s)",
+            ",".join(profile.notify.on),
+            profile.notify.timeout,
+            profile.notify.command[0],
+            len(profile.notify.command) - 1,
+            env_note,
+        )
     return profile
 
 
@@ -819,8 +1116,12 @@ def install_profile(
         _copy_atomic(script_src, paths.runtime_path, 0o755)
 
     config_dest = paths.profile_path(profile.name)
+    profile_mode = 0o600 if profile.notify is not None else 0o644
     if not (config_dest.exists() and config_dest.samefile(config_file)):
-        _copy_atomic(config_file, config_dest, 0o644)
+        _copy_atomic(config_file, config_dest, profile_mode)
+    else:
+        os.chmod(config_dest, profile_mode)
+        os.chown(config_dest, 0, 0)
 
     _write_atomic(paths.unit_template_path, unit_text.encode("utf-8"), 0o644)
 
@@ -832,6 +1133,11 @@ def install_profile(
     _write_atomic(dropin_dir / "10-device.conf", dropin_text.encode("utf-8"), 0o644)
 
     _reload_daemons()
+
+    if profile.target.spindown and shutil.which("hdparm") is None:
+        log.warning("target.spindown is enabled, but 'hdparm' was not found in PATH")
+    if profile.notify is not None and shutil.which(profile.notify.command[0]) is None:
+        log.warning("notify.command executable not found in PATH: %s", profile.notify.command[0])
 
     log.info("installed profile %r", profile.name)
     log.info("config: %s", config_dest)
